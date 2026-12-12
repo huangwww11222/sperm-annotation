@@ -167,7 +167,7 @@ def reset(directory, uid, key, body, tracking_busy):
                 path.replace(folder / path.name)
             clean = dict(format='annotation-workspace-v1', mediaId=media_id, updatedBy=uid,
                          revision=revision + 1, generationId=uuid.uuid4().hex, currentFrame=0,
-                         manualAnnotations=[], manualBaselines=[], deletedObjectIds=[], deletedFrameObjects=[],
+                         manualAnnotations=[], manualBaselines=[], bodyAnnotations=[], deletedObjectIds=[], deletedFrameObjects=[],
                          deletedTrackingIds=[], anomalyFrames=[], pausedAnomalies=[], lastPausedContext=None,
                          normalMotionSamples=[], trackingFeedbackEvents=[],
                          display=dict(brightness=100, contrast=100, zoom=1))

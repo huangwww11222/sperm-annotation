@@ -5,7 +5,7 @@ import { savedTrackingCalibration } from '../../annotation/trackingCalibration'
 import { describeTrackingProgress, type TrackingProgressInput, type TrackingProgressView } from '../../annotation/trackingProgress'
 import type { Box } from '../../annotation/geometry'
 import { createToastController, type Toast } from '../../annotation/notices'
-import type { AnnotationObject, AnnotationTool, MediaAsset, TrackingFrameResult } from '../../types/annotation'
+import type { AnnotationObject, AnnotationTool, BodyAnnotation, MediaAsset, TrackingFrameResult } from '../../types/annotation'
 import { httpAnnotationApi } from '../../api/httpAnnotationApi'
 import { trackApi, type DuplicateVideo, type PackageImportResult, type TrackStatusResponse, type NormalMotionSample, type TrackingWarningSummary, type TrackingFeedbackEvent, type TrackingFeedbackInput, type TrackingRestartInput } from '../../api/trackApi'
 import { WorkspaceWrites, WorkspaceMergeConflict, type WorkspaceDraft } from '../../annotation/workspaceWrites'
@@ -156,6 +156,9 @@ const loadAnnotations = (): Record<string, AnnotationObject[]> => {
 }
 // Every edit replaces its media array. Avoid deep proxies/watch traversal of
 // tens of thousands of immutable AI boxes on each frame navigation or commit.
+export const bodiesByMedia = shallowRef<Record<string, BodyAnnotation[]>>({})
+export const frameBodies = computed(() => new Map((bodiesByMedia.value[currentMediaId.value] ?? [])
+  .filter(item => item.frameIndex === currentFrame.value).map(item => [item.objectId, item.bbox])))
 export const annotationsByMedia = shallowRef<Record<string, AnnotationObject[]>>(loadAnnotations())
 export const workspaceGenerations = new Map<string,string|undefined>()
 
@@ -271,10 +274,13 @@ export const getNextObjectId = (mediaId?: string): number => {
   }
   for (const [mid, ids] of Object.entries(deletedObjectIds.value)) if (!mediaId || mid === mediaId) for (const id of ids) maxId = Math.max(maxId, id)
   for (const [mid, items] of Object.entries(deletedFrameObjects.value)) if (!mediaId || mid === mediaId) for (const item of items) maxId = Math.max(maxId, item.objectId)
+  for (const [mid, bodies] of Object.entries(bodiesByMedia.value)) {
+    if (!mediaId || mid === mediaId) for (const body of bodies) maxId = Math.max(maxId, body.objectId)
+  }
   return maxId + 1
 }
 // Index membership only when annotations change; ordinary frame navigation does not scan the whole video.
-const objectsByFrame = computed(() => {
+export const objectsByFrame = computed(() => {
   const index = new Map<number, AnnotationObject[]>()
   for (const obj of annotationsByMedia.value[currentMediaId.value] ?? []) {
     const fi = obj.frameIndex ?? 0

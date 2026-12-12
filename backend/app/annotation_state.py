@@ -116,7 +116,7 @@ def validate_workspace_geometry(state: dict[str, Any], info: dict[str, Any]) -> 
         if x2 <= x1 or y2 <= y1 or min(x1,y1) < -1e-6 or x2 > maximum_x+1e-6 or y2 > maximum_y+1e-6:
             raise ValueError('框尺寸无效或越过原图边界')
     try:
-        for field in ('manualAnnotations','manualBaselines'):
+        for field in ('manualAnnotations','manualBaselines','bodyAnnotations'):
             values = state.get(field,[])
             if not isinstance(values,list):
                 raise ValueError(f'{field} 必须为数组')
@@ -132,6 +132,8 @@ def validate_workspace_geometry(state: dict[str, Any], info: dict[str, Any]) -> 
                     box(obj.get('bbox'),width,height)
                     continue
                 bbox,point = obj.get('bbox'),obj.get('point')
+                if field == 'bodyAnnotations' and (bbox is None or point is not None):
+                    raise ValueError('全身标注必须使用矩形框')
                 if bbox is None and point is None:
                     raise ValueError('人工对象缺少框或点坐标')
                 if bbox is not None:

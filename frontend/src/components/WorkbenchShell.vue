@@ -19,6 +19,8 @@ const props = withDefaults(defineProps<{
   inspectorBadge?: string | number
   /** The page has nothing to inspect: no right panel and no button to open one. */
   noInspector?: boolean
+  /** A canvas mode owns its controls and temporarily uses the inspector space. */
+  canvasExpanded?: boolean
 }>(), { focused: false, focusKeepsInspector: false, drawerCount: 0, drawerForced: false, drawerBusy: false, inspectorForced: false, inspectorBadge: '', noInspector: false })
 
 const drawerOpen = defineModel<boolean>('drawerOpen', { default: false })
@@ -30,12 +32,12 @@ watch(inspectorCollapsed, value => { try { localStorage.setItem(key, String(valu
 const headerReady = ref(false)
 onMounted(() => { headerReady.value = !!document.getElementById('app-header-context') })
 const drawerVisible = computed(() => !props.focused && (drawerOpen.value || props.drawerForced))
-const inspectorVisible = computed(() => !props.noInspector && (!props.focused || props.focusKeepsInspector) && (!inspectorCollapsed.value || props.inspectorForced))
+const inspectorVisible = computed(() => !props.noInspector && !props.canvasExpanded && (!props.focused || props.focusKeepsInspector) && (!inspectorCollapsed.value || props.inspectorForced))
 defineExpose({ collapseInspector: () => { inspectorCollapsed.value = true } })
 // Panels glide only when toggled on their own. Focus mode and a forced pause panel change the layout in one step,
 // and the view anchoring in AnnotatePage needs the final size at once.
 const focusSwitching = ref(false)
-watch(() => props.focused, () => { focusSwitching.value = true; void nextTick(() => { focusSwitching.value = false }) }, { flush: 'sync' })
+watch([() => props.focused, () => props.canvasExpanded], () => { focusSwitching.value = true; void nextTick(() => { focusSwitching.value = false }) }, { flush: 'sync' })
 const panelsGlide = computed(() => motionAllowed.value && !focusSwitching.value)
 </script>
 
@@ -53,12 +55,12 @@ const panelsGlide = computed(() => motionAllowed.value && !focusSwitching.value)
     <section class="shell-center" data-workbench-region="canvas">
       <div v-if="focused" class="shell-focusbar"><div class="shell-context"><slot name="context" :inspector-visible="inspectorVisible" /></div></div>
       <div class="shell-canvas"><slot name="canvas" /></div>
-      <div v-if="$slots.bottom" class="shell-bottom"><slot name="bottom" /></div>
+      <div v-if="$slots.bottom" v-show="!canvasExpanded" class="shell-bottom"><slot name="bottom" /></div>
     </section>
     <Transition name="inspector-glide" :css="panelsGlide && !inspectorForced"><aside v-show="inspectorVisible" class="shell-inspector" data-workbench-region="inspector">
       <button v-if="!inspectorForced" class="icon-button shell-collapse" title="收起面板" aria-label="收起检查面板" @click="inspectorCollapsed = true"><AppIcon name="panel" :size="15" /></button>
       <slot name="inspector" />
     </aside></Transition>
-    <button v-if="!noInspector && !inspectorVisible && (!focused || focusKeepsInspector)" class="shell-inspector-open" title="展开检查面板" aria-label="展开检查面板" @click="inspectorCollapsed = false"><AppIcon name="panel" :size="16" /><span v-if="inspectorBadge !== ''">{{ inspectorBadge }}</span></button>
+    <button v-if="!noInspector && !canvasExpanded && !inspectorVisible && (!focused || focusKeepsInspector)" class="shell-inspector-open" title="展开检查面板" aria-label="展开检查面板" @click="inspectorCollapsed = false"><AppIcon name="panel" :size="16" /><span v-if="inspectorBadge !== ''">{{ inspectorBadge }}</span></button>
   </div>
 </template>

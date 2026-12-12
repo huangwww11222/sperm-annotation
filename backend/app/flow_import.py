@@ -103,7 +103,22 @@ def checked_judgements(data: Any, record: dict) -> dict:
     picked = sorted(set(picked) | set(answers))
     if set(store.second_list(record, set(picked), {})) != set(answers):
         raise Skip('判定没有判完')
-    return {'picked': picked, 'answers': answers, 'scanned': data.get('scanned') is True}
+    from . import flow_bodies
+    scanned = data.get('scanned') is True
+    boxes = data.get('bodyBoxes', [])
+    if not isinstance(boxes, list):
+        raise Skip('全身框格式无效')
+    heads = dict(flow_bodies.anchors(record, answers, scanned)) if boxes else {}
+    saved = {}
+    for entry in boxes:
+        if (not isinstance(entry, dict) or not isinstance(entry.get('targetId'), str)
+                or type(entry.get('frameIndex')) is not int):
+            raise Skip('全身框未关联有效的目标和帧')
+        pair = (entry['targetId'], entry['frameIndex'])
+        if pair in saved or pair not in heads or not flow_bodies.valid(entry.get('bbox'), heads[pair], record):
+            raise Skip('全身框无效、重复或未覆盖头框')
+        saved[pair] = entry['bbox']
+    return {'picked': picked, 'answers': answers, 'scanned': scanned, 'bodyBoxes': flow_bodies.entries(saved)}
 
 
 def pending(directory: Path) -> tuple[dict, dict] | None:

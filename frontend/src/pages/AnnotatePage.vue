@@ -20,6 +20,12 @@ import WorkbenchShell from '../components/WorkbenchShell.vue'
 import WorkbenchFrameStrip from '../components/WorkbenchFrameStrip.vue'
 import TrackingProgress from '../components/TrackingProgress.vue'
 import AppIcon from '../components/AppIcon.vue'
+import { bodiesByMedia, frameBodies, objectsByFrame, workspaceReadError } from '../stores/workspace/state'
+import { setSelectedBody, writeBody } from '../stores/workspace/editing'
+import BodyCropEditor from '../components/BodyCropEditor.vue'
+import HeadFramePreview from '../components/HeadFramePreview.vue'
+import type { BodyCropItem, PixelBox } from '../annotation/bodyCrop'
+import type { Box } from '../annotation/geometry'
 import AnnotationOverlay from '../components/AnnotationOverlay.vue'
 import AnnotationTrackingFeedback from '../components/AnnotationTrackingFeedback.vue'
 import ToolButton from '../components/ToolButton.vue'
@@ -51,6 +57,78 @@ const {
   trackingError,trackingProgress,trackingProgressViewFor,currentTrackingProgress,currentTrackingFinished,trackingRetryLabel,trackingRetryBusy,retryTracking,isTrackingMedia,workspaceRecoveryRequired,saveRecoveryLabel,retryWorkspaceSave,reloadWorkspaceFromServer,
   restartTrackingFromEarlierFrame, retryTrackingRestart, cancelTrackingRestartRequest, trackingRestartBusy, trackingRestartError, trackingRestartPendingAction, trackingRestartStorageWarning,
 } = useWorkspace()
+const cropFrame = ref<number | null>(null)
+const bodySaving = ref(false)
+const toCropPixels = (box: Box, w: number, h: number): PixelBox =>
+  [Math.max(0, box.x * w / 100), Math.max(0, box.y * h / 100),
+    Math.min(w, (box.x + box.width) * w / 100), Math.min(h, (box.y + box.height) * h / 100)]
+const cropItems = computed<BodyCropItem[]>(() => {
+  const media = selectedMedia.value
+  const w = media?.width, h = media?.height
+  if (!w || !h || cropFrame.value === null || cropFrame.value !== currentFrame.value) return []
+  return currentObjects.value.flatMap(object => {
+    if (!object.bbox || !object.objectId) return []
+    const body = frameBodies.value.get(object.objectId)
+    return [{ frameIndex: currentFrame.value, targetId: String(object.objectId), head: toCropPixels(object.bbox, w, h),
+      bbox: body ? toCropPixels(body, w, h) : null }]
+  })
+})
+function openBodyCrop() {
+  if (!selectedMedia.value?.serverMediaId || !selectedMedia.value.width || !selectedMedia.value.height || !currentObjects.value.some(o => o.bbox && o.objectId)) return
+  pausePlayback()
+  libraryOpen.value = false
+  cropFrame.value = currentFrame.value
+}
+function bodyStart() {
+  const selected = cropItems.value.findIndex(item => item.targetId === String(selectedObject.value?.objectId))
+  return selected >= 0 ? selected : Math.max(0, cropItems.value.findIndex(item => !item.bbox))
+}
+async function saveBodyCrop(item: BodyCropItem, box: PixelBox | null) {
+  const media = selectedMedia.value
+  const head = currentObjects.value.find(object => String(object.objectId) === item.targetId)
+  if (!media?.width || !media.height || currentFrame.value !== item.frameIndex || !head?.bbox) throw new Error('原帧或头框已变化，请重新打开')
+  if (toCropPixels(head.bbox, media.width, media.height).some((coordinate, i) => coordinate !== item.head[i])) {
+    throw new Error('头框已变化，请重新打开全身框')
+  }
+  const normalized = box ? { x: box[0] / media.width * 100, y: box[1] / media.height * 100,
+    width: (box[2] - box[0]) / media.width * 100, height: (box[3] - box[1]) / media.height * 100 } : null
+  if (!writeBody(head, normalized)) throw new Error('无法修改当前全身框，请检查工作区状态')
+  await persistWorkspaceState(media.id, true)
+}
+async function nextBodyFrame() {
+  const from = cropFrame.value
+  if (from === null || exactFrameLoading.value) return
+  await seekByFrame(1)
+  if (cropFrame.value === from) cropFrame.value = currentFrame.value
+}
+const headPreviewOpen = ref(false)
+const labelCanvasOpen = computed(() => headPreviewOpen.value || cropFrame.value !== null)
+const previewHeads = computed(() => {
+  const frames = new Map<number, { id: string; box: PixelBox }[]>()
+  const media = selectedMedia.value
+  if (!headPreviewOpen.value || !media?.width || !media.height) return frames
+  const { width, height } = media
+  for (const [frame, objects] of objectsByFrame.value) {
+    const heads = objects.flatMap(object => object.bbox
+      ? [{ id: String(object.objectId ?? object.id), box: toCropPixels(object.bbox, width, height) }]
+      : [])
+    if (heads.length) frames.set(frame, heads)
+  }
+  return frames
+})
+function openHeadPreview() {
+  pausePlayback()
+  libraryOpen.value = false
+  headPreviewOpen.value = true
+}
+function closeLabelCanvas() {
+  const tool = headPreviewOpen.value ? 'preview-heads' : 'label-body'
+  cropFrame.value = null
+  headPreviewOpen.value = false
+  void nextTick(() => toolbarRef.value?.querySelector<HTMLElement>(`[data-testid="${tool}"]`)?.focus({ preventScroll: true }))
+}
+watch(currentMediaId, () => { cropFrame.value = null; headPreviewOpen.value = false; bodySaving.value = false })
+
 // The review step uses this same workbench: same boxes, same tools, same saves.
 // Review mode swaps tracking controls for the review checklist.
 const props = withDefaults(defineProps<{ mode?: 'annotate' | 'review' }>(), { mode: 'annotate' })
@@ -124,6 +202,18 @@ const entryBoxes = computed(() => {
     out.set(o.frameIndex ?? 0, [b.x / 100 * w, b.y / 100 * h, (b.x + b.width) / 100 * w, (b.y + b.height) / 100 * h])
   }
   return out
+})
+const entryBodies = computed(() => {
+  const boxes = new Map<number, [number, number, number, number]>()
+  const media = selectedMedia.value
+  if (!media?.width || !media.height || !currentEntry.value) return boxes
+  for (const b of bodiesByMedia.value[currentMediaId.value] ?? []) {
+    if (b.objectId !== currentEntry.value.objectId || !entryBoxes.value.has(b.frameIndex)) continue
+    const { x, y, width, height } = b.bbox
+    boxes.set(b.frameIndex, [x * media.width / 100, y * media.height / 100,
+      (x + width) * media.width / 100, (y + height) * media.height / 100])
+  }
+  return boxes
 })
 const cardFrameReader = computed(() => { const id = selectedMedia.value?.serverMediaId, enhanced = enhancedView.value; return (fi: number) => readFrame(id!, fi, enhanced) })
 const cardVisible = computed(() => reviewing.value && reviewView.value === 'cards' && !!selectedMedia.value?.serverMediaId)
@@ -280,8 +370,8 @@ function importDialogKeys(e:KeyboardEvent){if(e.key==='Escape'){e.preventDefault
 const scrollContainerRef = ref<HTMLDivElement | null>(null), stageRef = ref<HTMLDivElement | null>(null), loupe = ref<HTMLCanvasElement | null>(null)
 const focused = ref(false), labels = ref(false), hiddenBoxes = ref(false), magnifier = ref(false), spaceHeld = ref(false)
 // Switching or importing videos stays possible while the current video tracks.
-const libraryBusy = computed(() => submissionBusy.value || mediaImportBusy.value || !!duplicateImport.value || !!deletingMediaId.value || objectDeletionBusy.value || trackingFeedbackBusy.value || trackingRestartBusy.value || !!trackingRestartPendingAction.value || !!objectDeletionPendingAction.value || trackingFeedbackPending.value)
-const mediaBusy = computed(() => submissionBusy.value || mediaImportBusy.value || !!duplicateImport.value || isAiBusy.value || !!deletingMediaId.value || objectDeletionBusy.value || trackingFeedbackBusy.value || trackingRestartBusy.value || !!trackingRestartPendingAction.value || !!objectDeletionPendingAction.value || trackingFeedbackPending.value)
+const libraryBusy = computed(() => bodySaving.value || submissionBusy.value || mediaImportBusy.value || !!duplicateImport.value || !!deletingMediaId.value || objectDeletionBusy.value || trackingFeedbackBusy.value || trackingRestartBusy.value || !!trackingRestartPendingAction.value || !!objectDeletionPendingAction.value || trackingFeedbackPending.value)
+const mediaBusy = computed(() => bodySaving.value || submissionBusy.value || mediaImportBusy.value || !!duplicateImport.value || isAiBusy.value || !!deletingMediaId.value || objectDeletionBusy.value || trackingFeedbackBusy.value || trackingRestartBusy.value || !!trackingRestartPendingAction.value || !!objectDeletionPendingAction.value || trackingFeedbackPending.value)
 const jumpFrame = ref(1)
 // The shell keeps the media drawer closed while a video is open (it opens itself
 // when nothing is selected) and the inspector forced open while tracking is paused.
@@ -499,6 +589,7 @@ const videoDeletionVisible = computed(() => !!lastVideoObjectDeletion.value && !
 function deleteSelectedFrame() {
   const object = selectedObject.value
   if (!object || editingBlocked.value || objectDeletionBusy.value || trackingFeedbackPending.value || objectDeletionPendingAction.value) return
+  if (activeTool.value === 'body') { setSelectedBody(null); return }
   removeObject(object.id)
   if (!currentObjects.value.some(item => item.id === object.id)) {
     clearSelection()
@@ -650,7 +741,7 @@ onMounted(() => { toolbarObserver = new ResizeObserver(measureToolbar); if (tool
 onUnmounted(() => toolbarObserver?.disconnect())
 const remeasureToolbar = async () => { toolbarCompact.value = false; await nextTick(); measureToolbar() }
 watch(() => [props.mode, focused.value], remeasureToolbar)
-watch(cardTools, remeasureToolbar)
+watch([cardTools, labelCanvasOpen], remeasureToolbar)
 let pointerActive = false
 let normalView: { mediaId: string; zoom: number; base: {w:number;h:number}; left: number; top: number; pageY: number } | null = null
 let priorOverflow = '', priorHeaderInert = false
@@ -862,6 +953,7 @@ async function retrySave(){
   try{await retryWorkspaceSave()}catch{/* The store logs and exposes the failure. */}
 }
 function keys(e:KeyboardEvent){
+  if (labelCanvasOpen.value) return
   if(document.querySelector('[data-user-guide][open], [data-object-delete-dialog][open], [data-reimport-dialog]'))return
 
   if(e.isComposing||e.keyCode===229||document.querySelector('[data-completion-dialog]'))return
@@ -925,7 +1017,7 @@ watch(selectedMediaId,async id=>{closeRestartDialog();cancelPointer();mousePixel
 watch(()=>[selectedMedia.value?.width,selectedMedia.value?.height],fit)
 onMounted(()=>{
   restoreImportIntent()
-  observer=new ResizeObserver(()=>{const scroller=scrollContainerRef.value;if(scroller)size.value={w:scroller.clientWidth,h:scroller.clientHeight};if(zoom.value===1 && !pauseResizeLocked)fit()})
+  observer=new ResizeObserver(()=>{const scroller=scrollContainerRef.value;if(labelCanvasOpen.value||!scroller?.clientWidth||!scroller.clientHeight)return;size.value={w:scroller.clientWidth,h:scroller.clientHeight};if(zoom.value===1 && !pauseResizeLocked)fit()})
   if(scrollContainerRef.value)observer.observe(scrollContainerRef.value)
   window.addEventListener('keydown',keys);window.addEventListener('keyup',keyup);window.addEventListener('blur',blur);window.addEventListener('beforeunload',beforeUnload)
   removeGuard=addLeaveGuard(async()=>{if(mediaBusy.value)return false;cancelHeadBox();cancelExtend();cancelPointer();pausePlayback();try{await persistWorkspaceState(currentMediaId.value,true);return true}catch{return false}})
@@ -961,7 +1053,7 @@ onUnmounted(()=>{if(reviewRefresh)clearTimeout(reviewRefresh);cancelHeadBox();ca
         <div class="mt-5 flex justify-end gap-3"><button class="btn-secondary" :disabled="reimportSaving||duplicateImport.pending" @click="cancelDuplicateImport">取消导入</button><button v-if="duplicateImport.canOverwrite" class="btn-primary" :disabled="reimportSaving" @click="confirmDuplicateImport">{{ reimportSaving?'正在覆盖…':duplicateImport.pending?'重试覆盖':'覆盖并重新标注' }}</button></div>
       </section>
     </div></Teleport>
-    <WorkbenchShell name="annotate" :focused="focused" :focus-keeps-inspector="reviewing || !!collaborationConflict" drawer-label="素材库" :drawer-count="mediaAssets.length" :drawer-forced="!selectedMedia" :drawer-busy="backgroundTracking||importRunning" v-model:drawer-open="libraryOpen" :inspector-forced="showPauseFeedback || !!collaborationConflict" :inspector-badge="currentObjects.length">
+    <WorkbenchShell name="annotate" :focused="focused" :canvas-expanded="labelCanvasOpen" :focus-keeps-inspector="reviewing || !!collaborationConflict" drawer-label="素材库" :drawer-count="mediaAssets.length" :drawer-forced="!selectedMedia" :drawer-busy="backgroundTracking||importRunning" v-model:drawer-open="libraryOpen" :inspector-forced="showPauseFeedback || !!collaborationConflict" :inspector-badge="currentObjects.length">
       <template #context="{ inspectorVisible }"><span class="annot-context" :class="{'is-tracking':(!inspectorVisible||reviewing)&&(currentTrackingProgress||currentTrackingFinished)}" data-testid="annotation-stage-status" aria-label="标注工作区状态">
         <span class="ctx-file">
           <AppIcon v-if="selectedMedia" class="ctx-file-icon" :name="isVideo?'film':'image'" :size="16" />
@@ -973,9 +1065,9 @@ onUnmounted(()=>{if(reviewRefresh)clearTimeout(reviewRefresh);cancelHeadBox();ca
         <TrackingProgress v-if="!inspectorVisible || reviewing" variant="compact" :view="currentTrackingProgress" :finished="currentTrackingFinished" />
         <span class="ctx-actions">
           <!-- Focus mode: the minimap shrinks to a thumbnail in this bar instead of covering the picture. -->
-          <AnnotationMinimap v-if="focused && selectedMedia && minimapOn && !reviewing" class="focus-map" docked :width="50" :source="minimapSource" :scroller="scrollContainerRef" :stage="stageRef" :media-width="selectedMedia.width||4" :media-height="selectedMedia.height||3" :redraw-key="`${currentMediaId}:${currentFrame}:${exactFrameUrl}:${stageSize.w}`" />
+          <AnnotationMinimap v-if="!labelCanvasOpen && focused && selectedMedia && minimapOn && !reviewing" class="focus-map" docked :width="50" :source="minimapSource" :scroller="scrollContainerRef" :stage="stageRef" :media-width="selectedMedia.width||4" :media-height="selectedMedia.height||3" :redraw-key="`${currentMediaId}:${currentFrame}:${exactFrameUrl}:${stageSize.w}`" />
           <!-- Focus mode hides the task card: the same scan step, compact, so the flow is unchanged. -->
-          <template v-if="focused && isVideo && !reviewing && checkFrames.length">
+          <template v-if="!labelCanvasOpen && focused && isVideo && !reviewing && checkFrames.length">
             <span v-if="!scanComplete" class="focus-scan" data-testid="focus-scan">
               <span class="shell-meta">查漏 第 {{ (checkFrames.findIndex(item => item.frame === currentFrame) + 1) || (scannedCount + 1) }} / {{ checkFrames.length }} 张<template v-if="scanBlocks.length > 1"> · 第 {{ blockIndex + 1 }} / {{ scanBlocks.length }} 块</template></span>
               <span v-if="scanBlocks.length > 1" class="scan-grid mini" :style="{ '--cols': blockCols }" aria-hidden="true"><i v-for="cell in blockCells" :key="cell.i" class="scan-cell" :class="{ done: cell.i < blockIndex, current: cell.i === blockIndex }" /></span>
@@ -984,15 +1076,22 @@ onUnmounted(()=>{if(reviewRefresh)clearTimeout(reviewRefresh);cancelHeadBox();ca
             </span>
             <span v-else-if="completionRunning" class="shell-meta">正在补全…</span>
           </template>
-          <button v-if="!reviewing && reviewMediaId && review.status.value!=='passed' && (!checkFrames.length || scanComplete)" class="btn-secondary ctx-step" data-testid="go-review" :disabled="completionRunning" @click="goReview">{{ completionRunning ? '补全中…' : '提交审查' }}<AppIcon v-if="!completionRunning" name="next" :size="14" /></button>
+          <button v-if="!reviewing && reviewMediaId && review.status.value!=='passed' && (!checkFrames.length || scanComplete)" class="btn-secondary ctx-step" data-testid="go-review" :disabled="completionRunning || bodySaving" @click="goReview">{{ completionRunning ? '补全中…' : '提交审查' }}<AppIcon v-if="!completionRunning" name="next" :size="14" /></button>
           <button v-if="reviewing" class="btn-secondary ctx-step" @click="router.push('/annotate')"><AppIcon name="prev" :size="14" />回到标注</button>
           <AnnotationDatasetExport />
           <button v-if="focused" class="header-help" title="使用说明和快捷键 (?)" @click="openHelp"><AppIcon name="help" :size="16" /><span>帮助</span></button>
         </span>
       </span></template>
-      <template #drawer><MediaLibrary :busy="libraryBusy" :reviewing="reviewing" @select="id=>{selectedMediaId=id;libraryOpen=false}" /></template>
+      <template #drawer><MediaLibrary :busy="libraryBusy" :reviewing="reviewing" @select="id=>{if(!bodySaving){selectedMediaId=id;libraryOpen=false}}" /></template>
       <template #canvas>
-      <div class="annotation-view-body" :class="{'with-pause-details':focused && showPauseFeedback && pauseDetailsOpen}">
+      <HeadFramePreview v-if="headPreviewOpen && selectedMedia?.serverMediaId && selectedMedia.width && selectedMedia.height"
+        :media-id="selectedMedia.serverMediaId" back-label="返回工作台" :width="selectedMedia.width" :height="selectedMedia.height"
+        :frame-count="maxFrameIndex + 1" :boxes="previewHeads" :start-frame="currentFrame" :enhanced="enhancedView" @close="closeLabelCanvas" />
+      <BodyCropEditor v-if="cropFrame !== null && selectedMedia?.serverMediaId && selectedMedia.width && selectedMedia.height"
+        :key="cropFrame" :media-id="selectedMedia.serverMediaId" back-label="返回工作台" :width="selectedMedia.width" :height="selectedMedia.height"
+        :items="cropItems" :start-at="bodyStart()" :has-next-frame="currentFrame < maxFrameIndex" :frame-loading="exactFrameLoading"
+        :save="saveBodyCrop" @close="closeLabelCanvas" @saving="bodySaving = $event" @next-frame="nextBodyFrame" />
+      <div v-show="!labelCanvasOpen" class="annotation-view-body" :class="{'with-pause-details':focused && showPauseFeedback && pauseDetailsOpen}">
         <div class="annotation-canvas">
           <TransitionGroup name="notice" tag="div" class="workbench-notices" aria-label="未处理提示">
             <AppNotice v-if="importError" key="import" @close="importError=''">{{ importError }}</AppNotice>
@@ -1017,10 +1116,10 @@ onUnmounted(()=>{if(reviewRefresh)clearTimeout(reviewRefresh);cancelHeadBox();ca
                 <i v-for="([left, top, right, bottom], index) in frameHints" :key="index" class="frame-hint"
                    :style="{ left: `${(left + right) / 2}%`, top: `${(top + bottom) / 2}%`, width: `calc(${(right - left) * 2.2}% + 14px)` }" />
               </div>
-              <AnnotationOverlay :objects="displayObjects" :selected="selectedObjectId" :width="stageSize.w" :height="stageSize.h" :draft="tempBbox" :labels="labels" :hidden="hiddenBoxes || (!!frameError && !exactFrameUrl)" />
+              <AnnotationOverlay :bodies="frameBodies" :objects="displayObjects" :selected="selectedObjectId" :width="stageSize.w" :height="stageSize.h" :draft="tempBbox" :labels="labels" :hidden="hiddenBoxes || (!!frameError && !exactFrameUrl)" />
             </div>
           </div>
-          <TargetReviewCard v-if="cardVisible && currentEntry && !reviewEnd" ref="reviewCard" :entry="currentEntry" :remaining="Math.max(1,openTargets)" :can-go-back="queueIndex>0" :boxes="entryBoxes" :media-width="selectedMedia?.width||1" :media-height="selectedMedia?.height||1" :read-frame="cardFrameReader" :answer="currentEntry.repeat?(reviewRound?.repeats?.[currentEntry.objectId]??null):(reviewRound?.results?.[currentEntry.objectId]??null)" :busy="cardBusy||review.busy.value" @answer="answerCard" @split="splitCard" @fix="fixInCanvas" @prev="prevCard" />
+          <TargetReviewCard v-if="cardVisible && currentEntry && !reviewEnd" ref="reviewCard" :entry="currentEntry" :remaining="Math.max(1,openTargets)" :can-go-back="queueIndex>0" :boxes="entryBoxes" :bodies="entryBodies" :media-width="selectedMedia?.width||1" :media-height="selectedMedia?.height||1" :read-frame="cardFrameReader" :answer="currentEntry.repeat?(reviewRound?.repeats?.[currentEntry.objectId]??null):(reviewRound?.results?.[currentEntry.objectId]??null)" :busy="cardBusy||review.busy.value" @answer="answerCard" @split="splitCard" @fix="fixInCanvas" @prev="prevCard" />
           <Transition name="tr-end" :css="motionAllowed"><div v-if="cardVisible && reviewEnd && reviewEnd!=='passed' && reviewEnd!=='start'" class="review-end" data-testid="review-end">
             <template v-if="reviewEnd==='unknown'"><AppIcon name="alert" :size="28" /><h2>第 {{ (firstUnknownFrame??0)+1 }} 帧没有任何标注</h2><p>这一帧确实没有精子吗？</p><div class="review-end-actions"><button class="btn-secondary" @click="reviewView='canvas';seekFrame(firstUnknownFrame??0)">去这一帧补框</button><button class="btn-primary" :disabled="review.busy.value" @click="confirmUnknownEmpty">确认没有</button></div></template>
             <template v-else-if="reviewEnd==='playthrough'"><AppIcon name="play" :size="28" /><h2>最后一步</h2><p>快速播放一遍全片，看看有没有明显漏掉的。</p><div class="review-end-actions"><button class="btn-primary" data-testid="review-playthrough" :disabled="isAiBusy" @click="startPlaythrough">开始播放</button></div></template>
@@ -1028,20 +1127,23 @@ onUnmounted(()=>{if(reviewRefresh)clearTimeout(reviewRefresh);cancelHeadBox();ca
           </div></Transition>
           <div ref="toolbarRef" class="shell-tools" :class="{compact:toolbarCompact}" aria-label="标注工具">
             <span :key="mode" class="mode-tag" data-testid="workbench-mode"><AppIcon :name="reviewing?'check':'box'" :size="14" />{{ reviewing?'审查模式':'标注模式' }}</span>
+            <ToolButton v-if="isVideo && selectedMedia?.serverMediaId" icon="image" label="头框预览" data-testid="preview-heads" hint="按原始帧查看已标头框"
+              :disabled="workspaceRestoring || !!workspaceReadError || isAiBusy || !selectedMedia.width || !selectedMedia.height" @click="openHeadPreview" />
             <span v-if="reviewing" class="tool-seg" :style="{'--n':2,'--i':reviewView==='cards'?0:1}" role="group" aria-label="审查视图"><i class="tool-seg-thumb" aria-hidden="true" />
               <ToolButton icon="cards" label="逐个确认" hint="一个目标一张卡片，回答是不是精子" keys="Tab" tip-align="start" :selected="reviewView==='cards'" :pressed="reviewView==='cards'" data-testid="view-cards" @click="reviewView='cards'" />
               <ToolButton icon="image" label="看画面" hint="回到整幅画面查看和修改" keys="Tab" :selected="reviewView==='canvas'" :pressed="reviewView==='canvas'" data-testid="view-canvas" @click="reviewView='canvas'" />
             </span>
             <template v-if="!cardTools">
               <i class="shell-tools-sep" />
-              <span class="tool-seg" :style="{'--n':2,'--i':activeTool==='select'?1:0}" role="group" aria-label="画框工具"><i class="tool-seg-thumb" aria-hidden="true" />
-                <ToolButton icon="box" label="标注" hint="点一下精子头补框（其他帧检到的同一个头一起加上）；按住拖动画框" keys="B" :tip-align="reviewing?'center':'start'" :selected="activeTool==='smart'" :pressed="activeTool==='smart'" :disabled="editingBlocked" @click="selectTool('smart')" />
+              <span class="tool-seg" :style="{'--n':isVideo?3:2,'--i':activeTool==='body'?2:activeTool==='select'?1:0}" role="group" aria-label="画框工具"><i class="tool-seg-thumb" aria-hidden="true" />
+                <ToolButton icon="box" label="头框" hint="点一下精子头补框（其他帧检到的同一个头一起加上）；按住拖动画框" keys="B" :tip-align="reviewing?'center':'start'" :selected="activeTool==='smart'" :pressed="activeTool==='smart'" :disabled="editingBlocked" @click="selectTool('smart')" />
                 <ToolButton icon="cursor" label="选择" hint="只选中、移动和缩放已有的框，不会新加框" keys="V" :selected="activeTool==='select'" :pressed="activeTool==='select'" :disabled="editingBlocked" @click="selectTool('select')" />
+                <ToolButton v-if="isVideo" icon="box" label="全身框" data-testid="label-body" hint="打开当前帧的局部图，每个目标点两个对角点" :selected="activeTool==='body'" :pressed="activeTool==='body'" :disabled="editingBlocked || !selectedMedia?.serverMediaId || !currentObjects.some(o => o.bbox && o.objectId)" @click="openBodyCrop" />
               </span>
               <i class="shell-tools-sep" />
               <ToolButton icon="undo" label="撤销" hint="撤回上一步" keys="Ctrl/⌘ Z" aria-label="撤销本帧操作" :disabled="editingBlocked||!!objectDeletionPendingAction||trackingFeedbackPending||!canUndo" @click="undo" />
               <ToolButton icon="redo" label="重做" hint="恢复刚撤回的一步" keys="Ctrl/⌘ ⇧ Z" aria-label="重做本帧操作" :disabled="editingBlocked||!!objectDeletionPendingAction||trackingFeedbackPending||!canRedo" @click="redo" />
-              <ToolButton icon="trash" label="删除" hint="删掉本帧选中的框；整条删除在右侧对象里" keys="Del" class="delete-frame-tool" aria-label="删除本帧选中对象" :disabled="editingBlocked||!selectedObject||!!objectDeletionPendingAction||trackingFeedbackPending" @click="deleteSelectedFrame" />
+              <ToolButton icon="trash" label="删除" :hint="activeTool==='body'?'只移除这个目标在本帧的全身框':'删掉本帧选中的对象'" keys="Del" class="delete-frame-tool" :aria-label="activeTool==='body'?'删除本帧全身框':'删除本帧选中对象'" :disabled="editingBlocked||!selectedObject||!!objectDeletionPendingAction||trackingFeedbackPending" @click="deleteSelectedFrame" />
               <i class="shell-tools-sep" />
             </template>
             <i v-else class="shell-tools-sep" />
@@ -1079,11 +1181,11 @@ onUnmounted(()=>{if(reviewRefresh)clearTimeout(reviewRefresh);cancelHeadBox();ca
         <aside v-show="focused && showPauseFeedback && pauseDetailsOpen" ref="focusDetailsHost" class="pause-details-dock" aria-label="暂停检查依据" />
       </div>
       <Teleport :to="pauseControlHost || 'body'" :disabled="focused || !pauseControlHost">
-      <AnnotationTrackingFeedback v-if="showPauseFeedback" :compact="focused" :details-open="pauseDetailsOpen" :details-target="pauseDetailsTarget" @update:details-open="setPauseDetails" :paused-frame="trackingPausedFrame" :current-frame="currentFrame" :notices="pausedAnomalies" :target="feedbackTarget" :remaining="unresolvedAnomalies.length" v-model:learn="learnNormalMotion" :disabled="feedbackBlocked" :busy="trackingFeedbackBusy" :pending="trackingFeedbackPending" :error="trackingFeedbackError" :can-restart-earlier="canRestartEarlier" :missing-target="missingFeedbackTarget" :can-copy-missing-target="canCopyMissingFeedbackTarget" :previous-target-frame="previousFeedbackTargetFrame" @restart="openRestartDialog" @select="selectFeedbackObject" @return="returnToPausedFrame" @confirm="confirmFeedback" @retry="retryTrackingAnomalyFeedback" @restore-missing="restoreMissingFeedbackTarget" @locate-previous="locatePreviousFeedbackTarget" />
+      <AnnotationTrackingFeedback v-if="showPauseFeedback && !labelCanvasOpen" :compact="focused" :details-open="pauseDetailsOpen" :details-target="pauseDetailsTarget" @update:details-open="setPauseDetails" :paused-frame="trackingPausedFrame" :current-frame="currentFrame" :notices="pausedAnomalies" :target="feedbackTarget" :remaining="unresolvedAnomalies.length" v-model:learn="learnNormalMotion" :disabled="feedbackBlocked" :busy="trackingFeedbackBusy" :pending="trackingFeedbackPending" :error="trackingFeedbackError" :can-restart-earlier="canRestartEarlier" :missing-target="missingFeedbackTarget" :can-copy-missing-target="canCopyMissingFeedbackTarget" :previous-target-frame="previousFeedbackTargetFrame" @restart="openRestartDialog" @select="selectFeedbackObject" @return="returnToPausedFrame" @confirm="confirmFeedback" @retry="retryTrackingAnomalyFeedback" @restore-missing="restoreMissingFeedbackTarget" @locate-previous="locatePreviousFeedbackTarget" />
       </Teleport>
-      <details v-if="focused && trackingCalibrationSummary.length" class="focus-calibration"><summary>已保存正常确认（{{ trackingCalibrationSummary.length }} 个对象） · 异常检测持续开启</summary><div class="calibration-items"><button v-for="item in trackingCalibrationSummary" :key="item.objectId" class="quiet-button" :disabled="feedbackBlocked||trackingFeedbackPending" @click="resetTrackingCalibration(item.objectId)">对象 {{ item.objectId }}<template v-if="item.overlapCount"> · {{ item.overlapCount }} 个重叠组合已确认</template> 恢复默认判断</button></div></details>
-      <div v-if="focused && trackingFeedbackError && trackingFeedbackPendingAction?.decision==='reset'" class="focus-calibration tracking-feedback-error" role="alert"><span>{{ trackingFeedbackError }}</span><button class="quiet-button" :disabled="trackingFeedbackBusy" @click="retryTrackingAnomalyFeedback">重试恢复默认判断</button></div>
-      <div v-if="focused && (frameDeletionVisible||videoDeletionVisible)" class="focus-calibration object-deletion-feedback" role="status"><span v-if="frameDeletionVisible">对象 {{ frameDeletion?.objectId }} 已删除本帧标注</span><span v-else-if="lastVideoObjectDeletion">对象 {{ lastVideoObjectDeletion.objectId }} 已删除 {{ lastVideoObjectDeletion.frameCount }} 帧标注</span><button class="quiet-button" :disabled="editingBlocked||!!objectDeletionPendingAction||trackingFeedbackPending||(frameDeletionVisible?!canUndo:!canUndoVideoDeletion)" @click="frameDeletionVisible?undoFrameDeletion():undoVideoDeletion()"><AppIcon name="undo" :size="13" />撤销</button></div>
+      <details v-if="!labelCanvasOpen && focused && trackingCalibrationSummary.length" class="focus-calibration"><summary>已保存正常确认（{{ trackingCalibrationSummary.length }} 个对象） · 异常检测持续开启</summary><div class="calibration-items"><button v-for="item in trackingCalibrationSummary" :key="item.objectId" class="quiet-button" :disabled="feedbackBlocked||trackingFeedbackPending" @click="resetTrackingCalibration(item.objectId)">对象 {{ item.objectId }}<template v-if="item.overlapCount"> · {{ item.overlapCount }} 个重叠组合已确认</template> 恢复默认判断</button></div></details>
+      <div v-if="!labelCanvasOpen && focused && trackingFeedbackError && trackingFeedbackPendingAction?.decision==='reset'" class="focus-calibration tracking-feedback-error" role="alert"><span>{{ trackingFeedbackError }}</span><button class="quiet-button" :disabled="trackingFeedbackBusy" @click="retryTrackingAnomalyFeedback">重试恢复默认判断</button></div>
+      <div v-if="!labelCanvasOpen && focused && (frameDeletionVisible||videoDeletionVisible)" class="focus-calibration object-deletion-feedback" role="status"><span v-if="frameDeletionVisible">对象 {{ frameDeletion?.objectId }} 已删除本帧标注</span><span v-else-if="lastVideoObjectDeletion">对象 {{ lastVideoObjectDeletion.objectId }} 已删除 {{ lastVideoObjectDeletion.frameCount }} 帧标注</span><button class="quiet-button" :disabled="editingBlocked||!!objectDeletionPendingAction||trackingFeedbackPending||(frameDeletionVisible?!canUndo:!canUndoVideoDeletion)" @click="frameDeletionVisible?undoFrameDeletion():undoVideoDeletion()"><AppIcon name="undo" :size="13" />撤销</button></div>
       </template>
       <template v-if="isVideo" #bottom>
         <button class="icon-button" aria-label="上一帧" title="上一帧 (←)" :disabled="isAiBusy||currentFrame===0" @click="seekByFrame(-1)"><AppIcon name="prev" :size="16" /></button>
@@ -1119,7 +1221,7 @@ onUnmounted(()=>{if(reviewRefresh)clearTimeout(reviewRefresh);cancelHeadBox();ca
       </section>
       <section v-show="!reviewing && (!showPauseFeedback || trackingCalibrationSummary.length || (trackingFeedbackError && trackingFeedbackPendingAction?.decision==='reset'))" class="shell-card annot-task" data-testid="prelabel-card">
         <template v-if="!showPauseFeedback">
-          <Transition name="task-swap" mode="out-in" :css="motionAllowed">
+          <Transition name="task-swap" :mode="motionAllowed ? 'out-in' : undefined" :css="motionAllowed">
           <div v-if="currentTrackingProgress || currentTrackingFinished" key="running" class="task-body">
             <div class="shell-card-head"><AppIcon name="spark" :size="16"/><strong>{{ prelabelRunning || currentTrackingFinished ? '自动预标' : 'AI 追踪' }}</strong></div>
             <TrackingProgress class="annot-tracking-progress" :view="currentTrackingProgress" :finished="currentTrackingFinished" />
@@ -1177,16 +1279,17 @@ onUnmounted(()=>{if(reviewRefresh)clearTimeout(reviewRefresh);cancelHeadBox();ca
       <section v-show="!(cardVisible && reviewRound)" class="shell-card annot-objects" aria-label="当前帧对象">
         <div class="shell-card-head"><strong>本帧</strong><span class="annot-count" data-testid="frame-object-count">{{ currentObjects.length }} 个框</span><span class="annot-split"><i class="manual" />人工 {{ frameManualCount }}<i class="ai" />AI {{ frameAiCount }}</span></div>
         <div class="object-selection" data-testid="selected-object-actions">
+          <p v-if="activeTool==='body'" class="object-no-selection">本帧已画全身框 {{ currentObjects.filter(o => frameBodies.has(o.objectId!)).length }}/{{ currentObjects.length }}。点击工具栏「全身框」，在局部图上点两个对角。</p>
           <template v-if="selectedObject">
             <div class="selection-context"><strong>对象 {{ selectedObject.objectId }}</strong><span>{{ selectedObject.source==='manual'?'人工':'AI 追踪' }}{{ selectedObject.confidence?` · ${Math.round(selectedObject.confidence*100)}%`:'' }}<template v-if="isVideo"> · {{ selectedObjectCoverage }}/{{ maxFrameIndex+1 }} 帧</template><template v-if="selectedObject.bbox"> · {{ (selectedObject.bbox.width*(selectedMedia?.width||0)/100).toFixed(0) }}×{{ (selectedObject.bbox.height*(selectedMedia?.height||0)/100).toFixed(0) }} px</template></span></div>
-            <div class="object-delete-actions"><button class="btn-secondary" data-testid="delete-object-frame" title="只删当前帧 (Delete)" :disabled="editingBlocked||trackingFeedbackPending||!!objectDeletionPendingAction" @click="deleteSelectedFrame"><AppIcon name="trash" :size="13" />删除本帧的框</button><button class="btn-secondary delete-video-button" data-testid="delete-object-video" :disabled="editingBlocked||!isVideo||!selectedMedia?.serverMediaId||trackingFeedbackPending||!!objectDeletionPendingAction" title="删除这个对象在整段视频所有帧中的框，可撤销" @click="openVideoDeletion"><AppIcon name="trash" :size="13" />删除全视频中此对象</button></div>
+            <div class="object-delete-actions"><button class="btn-secondary" data-testid="delete-object-frame" title="只删当前帧 (Delete)" :disabled="editingBlocked||trackingFeedbackPending||!!objectDeletionPendingAction" @click="deleteSelectedFrame"><AppIcon name="trash" :size="13" />{{ activeTool==='body'?'清除本帧全身框':'删除本帧对象' }}</button><button class="btn-secondary delete-video-button" data-testid="delete-object-video" :disabled="editingBlocked||!isVideo||!selectedMedia?.serverMediaId||trackingFeedbackPending||!!objectDeletionPendingAction" title="删除这个对象在整段视频所有帧中的框，可撤销" @click="openVideoDeletion"><AppIcon name="trash" :size="13" />删除全视频中此对象</button></div>
           </template>
-          <p v-else class="object-no-selection">{{ activeTool==='select'?'点击画面中的框，或下方编号选中对象。':'点一下精子头补框（其他帧检到的同一个头一起加上），按住拖动手动画框；点框可选中、拖动。' }}</p>
+          <p v-else-if="activeTool!=='body'" class="object-no-selection">{{ activeTool==='select'?'点击画面中的框，或下方编号选中对象。':'点一下精子头补框（其他帧检到的同一个头一起加上），按住拖动手动画框；点框可选中、拖动。' }}</p>
           <div v-if="frameDeletionVisible" class="object-deletion-feedback" role="status"><AppIcon name="check" :size="14"/><span>对象 {{ frameDeletion?.objectId }} 已删除本帧标注</span><button class="quiet-button" :disabled="editingBlocked||!canUndo||!!objectDeletionPendingAction||trackingFeedbackPending" @click="undoFrameDeletion"><AppIcon name="undo" :size="13" />撤销</button></div>
           <div v-else-if="videoDeletionVisible && lastVideoObjectDeletion" class="object-deletion-feedback" role="status"><AppIcon name="check" :size="14"/><span>对象 {{ lastVideoObjectDeletion.objectId }} 已删除 {{ lastVideoObjectDeletion.frameCount }} 帧标注</span><button class="quiet-button" :disabled="editingBlocked||!canUndoVideoDeletion||!!objectDeletionPendingAction||trackingFeedbackPending" @click="undoVideoDeletion"><AppIcon name="undo" :size="13" />撤销</button></div>
         </div>
         <div class="annot-chips" role="group" aria-label="本帧对象编号">
-          <button v-for="obj in currentObjects" :key="obj.id" class="annot-chip object-select" :class="[obj.source==='manual'?'manual':'ai',{selected:selectedObjectId===obj.id}]" :aria-pressed="selectedObjectId===obj.id" :aria-label="`选择对象 ${obj.objectId} ${obj.source==='manual'?'人工':'AI'}`" :title="`对象 ${obj.objectId} · ${obj.source==='manual'?'人工':'AI'}`" :disabled="editingBlocked||trackingFeedbackPending||!!objectDeletionPendingAction" @click="selectObject(obj.id)">{{ obj.objectId }}</button>
+          <button v-for="obj in currentObjects" :key="obj.id" class="annot-chip object-select" :class="[obj.source==='manual'?'manual':'ai',{selected:selectedObjectId===obj.id}]" :aria-pressed="selectedObjectId===obj.id" :aria-label="`选择对象 ${obj.objectId} ${obj.source==='manual'?'人工':'AI'}`" :title="`对象 ${obj.objectId} · ${obj.source==='manual'?'人工':'AI'}`" :disabled="editingBlocked||trackingFeedbackPending||!!objectDeletionPendingAction" @click="selectObject(obj.id)">{{ obj.objectId }}{{ activeTool==='body' && frameBodies.has(obj.objectId!)?' ✓':'' }}</button>
           <p v-if="!currentObjects.length" class="sidebar-empty">本帧还没有框</p>
         </div>
       </section>

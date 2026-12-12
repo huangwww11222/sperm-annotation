@@ -13,7 +13,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import Field
 
-from . import flow_export, flow_recheck, flow_store as store
+from . import flow_bodies, flow_export, flow_recheck, flow_store as store
 from .api_common import Key, LoggedRoute, Model, User
 from .auth import current_download_user
 from .review_workflow import ReviewError
@@ -68,11 +68,21 @@ class Settle(Model):
     revision: int = Field(ge=0)
 
 
+BodyCoordinates = Annotated[list[float], Field(min_length=4, max_length=4)]
+
+
+class BodyBox(Model):
+    runId: str = Field(min_length=1, max_length=64, pattern=r'^[A-Za-z0-9_-]+$')
+    bbox: BodyCoordinates | None
+    previous: BodyCoordinates | None
+
+
 class ExportBody(Model):
     mediaIds: list[MediaId] = Field(min_length=1, max_length=500)
     step: int = Field(default=4, ge=1, le=50)
     trainRatio: float = Field(default=.8, gt=0, le=1)
     includeSourceVideos: bool = Field(default=False, strict=True)
+    boxTarget: Literal['head', 'body'] | None = None
 
 
 def _latest_tasks() -> dict[str, dict]:
@@ -289,6 +299,16 @@ def put_scan(media_id: str, body: Scan, user: User):
     return store.save_scan(media_id, body.runId, body.points, body.ms, user['uid'])
 
 
+@router.get('/media/{media_id}/body-boxes')
+def body_boxes(media_id: str, user: User):
+    return flow_bodies.detail(media_id)
+
+
+@router.put('/media/{media_id}/body-boxes/{frame}/{key}')
+def save_body_box(media_id: str, frame: Annotated[int, Field(ge=0)], key: TargetKey, body: BodyBox, user: User):
+    return flow_bodies.save(media_id, body.runId, key, frame, body.bbox, body.previous, int(user['uid']))
+
+
 @router.get('/misses')
 def misses(user: User):
     return store.misses()
@@ -298,7 +318,7 @@ def misses(user: User):
 
 @router.post('/exports')
 def create_export(body: ExportBody, user: User, key: Key):
-    return flow_export.create(user['uid'], key, body.model_dump())
+    return flow_export.create(user['uid'], key, body.model_dump(exclude_none=True))
 
 
 @router.get('/exports')

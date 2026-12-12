@@ -17,7 +17,7 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, 
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.responses import Response, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, FiniteFloat
 from starlette.concurrency import run_in_threadpool
 
 from .auth import current_user, current_video_user, clear_video_session, set_video_session, hash_password, sign_jwt, verify_password
@@ -821,10 +821,16 @@ def save_workspace_state(media_id: str, payload: dict[str, Any], user: dict[str,
     def build(previous: dict[str, Any]) -> dict[str, Any]:
         clean = {**previous, **{k: v for k, v in payload.items() if k not in annotation_state.SERVER_FIELDS and not k.startswith("_")}}
         annotation_state.validate_deletions(clean)
-        annotation_state.validate_workspace_geometry(clean, source_media_info(directory))
-        if tracking_is_busy(media_id) and any(clean.get(field, []) != previous.get(field, []) for field in ("manualAnnotations", "manualBaselines", "deletedObjectIds", "deletedFrameObjects", "deletedTrackingIds")):
+        # A body-only update may omit the existing manual heads and their baselines.
+        heads = clean.get("manualAnnotations", []) if "bodyAnnotations" in payload else manual_annotations
+        baselines = clean.get("manualBaselines", []) if "bodyAnnotations" in payload else manual_baselines
+        info = source_media_info(directory)
+        annotation_state.validate_workspace_geometry(clean, info)
+        if tracking_is_busy(media_id) and any(clean.get(field, []) != previous.get(field, []) for field in ("manualAnnotations", "manualBaselines", "bodyAnnotations", "deletedObjectIds", "deletedFrameObjects", "deletedTrackingIds")):
             raise HTTPException(409, "AI Tracking 正在运行，暂时不能修改标注或删除范围")
         if payload.get("expectedRevision") is None:
+            if clean.get("bodyAnnotations", []) != previous.get("bodyAnnotations", []):
+                raise HTTPException(428, "修改全身标注需要工作区版本，请刷新页面")
             for field in ("deletedObjectIds", "deletedFrameObjects"):
                 if field in payload and payload[field] != previous.get(field, []):
                     raise HTTPException(428, "修改删除范围需要工作区版本，请刷新页面")
@@ -839,15 +845,22 @@ def save_workspace_state(media_id: str, payload: dict[str, Any], user: dict[str,
             # set, but never allow an unversioned request to add deletions.
             clean['deletedTrackingIds'] = existing_legacy_deleted
         known_deleted = set(previous.get("deletedAnnotationFrames", []))
-        for obj in [*previous.get("manualAnnotations", []), *manual_annotations]:
+        for obj in [*previous.get("manualAnnotations", []), *heads]:
             frame = int(obj.get("frameIndex", 0))
             if annotation_state.is_deleted(clean, frame, int(obj.get("objectId") or 0)):
                 known_deleted.add(frame)
         clean["deletedAnnotationFrames"] = sorted(known_deleted)
         # An old client may resend boxes cached before a deletion; control fields
         # remain authoritative and those boxes never become effective again.
-        clean["manualAnnotations"] = [obj for obj in manual_annotations if not annotation_state.is_deleted(clean, int(obj.get("frameIndex", 0)), int(obj.get("objectId") or 0))]
-        clean["manualBaselines"] = [obj for obj in manual_baselines if not annotation_state.is_deleted(clean, int(obj.get("frameIndex", 0)), int(obj.get("objectId") or 0))]
+        clean["manualAnnotations"] = [obj for obj in heads if not annotation_state.is_deleted(clean, int(obj.get("frameIndex", 0)), int(obj.get("objectId") or 0))]
+        clean["manualBaselines"] = [obj for obj in baselines if not annotation_state.is_deleted(clean, int(obj.get("frameIndex", 0)), int(obj.get("objectId") or 0))]
+        if previous.get("bodyAnnotations", []) != clean.get("bodyAnnotations", []):
+            from .annotation_completion import validate_body_edits
+            from .review_workflow import ReviewError
+            try:
+                validate_body_edits(directory, previous, clean, info)
+            except ReviewError as exc:
+                raise HTTPException(422, exc.message) from exc
         annotation_state.preserve_pause(previous, clean, payload, directory)
         return clean
     return annotation_state.write_state(directory, media_id, int(user["uid"]), idempotency_key if isinstance(idempotency_key, str) else "", payload, "workspace", build)
@@ -1457,6 +1470,30 @@ def video_frame(media_id: str, frame_index: int, enhance: bool = Query(default=F
         raise HTTPException(exc.status, str(exc)) from exc
     except Exception as exc:
         raise HTTPException(500, f"读取第 {frame_index} 帧失败：{exc}") from exc
+
+
+ProposalBox = tuple[FiniteFloat, FiniteFloat, FiniteFloat, FiniteFloat]
+
+
+class BodyProposalRequest(BaseModel):
+    frameIndex: int = Field(ge=0)
+    head: ProposalBox
+    otherHeads: list[ProposalBox] = Field(default_factory=list, max_length=1500)
+
+
+@app.post("/api/track/body-proposal/{media_id}")
+def body_proposal(media_id: str, req: BodyProposalRequest, user: dict[str, Any] = Depends(current_user)):
+    from . import flow_store
+    from .services import body_proposal as proposals
+    from .video_frames import FrameReadError
+
+    file = find_video(media_dir(media_id))
+    if not file:
+        raise HTTPException(404, '视频不存在')
+    try:
+        return proposals.suggest(file, req.frameIndex, req.head, req.otherHeads, flow=flow_store.is_flow(media_id))
+    except FrameReadError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
 
 
 class HeadBoxRequest(BaseModel):

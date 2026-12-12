@@ -14,6 +14,7 @@ const props = defineProps<{
   remaining: number
   /** Box per frame in source pixels, xyxy, for this target. */
   boxes: Map<number, [number, number, number, number]>
+  bodies?: Map<number, [number, number, number, number]>
   mediaWidth: number
   mediaHeight: number
   /** Blob of one source frame, in the view the canvas currently shows (raw or enhanced). */
@@ -62,8 +63,14 @@ onBeforeUnmount(() => observer?.disconnect())
 watch(tiles, () => nextTick(fit))
 
 const centre = (fi: number) => { const b = props.boxes.get(fi)!; return [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2, Math.hypot(b[2] - b[0], b[3] - b[1])] as const }
+function cropRadius(fi: number) {
+  const body = props.bodies?.get(fi)
+  if (!body) return radius.value
+  const [cx, cy] = centre(fi)
+  return Math.max(radius.value, 1.1 * Math.max(cx-body[0], cy-body[1], body[2]-cx, body[3]-cy))
+}
 function drawCrop(ctx: CanvasRenderingContext2D, image: ImageBitmap, fi: number, size: number) {
-  const [cx, cy] = centre(fi), r = radius.value
+  const [cx, cy] = centre(fi), r = cropRadius(fi)
   ctx.fillStyle = '#7f7f7f'; ctx.fillRect(0, 0, size, size)
   ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high'
   ctx.drawImage(image, cx - r, cy - r, 2 * r, 2 * r, 0, 0, size, size)
@@ -71,7 +78,7 @@ function drawCrop(ctx: CanvasRenderingContext2D, image: ImageBitmap, fi: number,
 /** The target's own box as it is on that frame (the crop is centred on it), the rest dimmed:
  *  one thing to look at, and a box sitting between two heads is plain to see. */
 function mark(ctx: CanvasRenderingContext2D, fi: number, size: number) {
-  const b = props.boxes.get(fi)!, s = size / (2 * radius.value), dpr = window.devicePixelRatio || 1, pad = 3 * dpr
+  const b = props.boxes.get(fi)!, s = size / (2 * cropRadius(fi)), dpr = window.devicePixelRatio || 1, pad = 3 * dpr
   const w = Math.min(size - 4 * dpr, Math.max(12 * dpr, (b[2] - b[0]) * s + 2 * pad))
   const h = Math.min(size - 4 * dpr, Math.max(12 * dpr, (b[3] - b[1]) * s + 2 * pad))
   const x = (size - w) / 2, y = (size - h) / 2
@@ -80,12 +87,20 @@ function mark(ctx: CanvasRenderingContext2D, fi: number, size: number) {
   ctx.fillStyle = 'rgba(0,0,0,.42)'; ctx.fill('evenodd')
   ctx.strokeStyle = '#ffc542'; ctx.lineWidth = 2.5 * dpr; ctx.lineJoin = 'round'
   ctx.strokeRect(x, y, w, h)
+  const body = props.bodies?.get(fi)
+  if (body) {
+    const [cx, cy] = centre(fi)
+    ctx.strokeStyle = '#62cfff'
+    ctx.setLineDash([5 * dpr, 3 * dpr])
+    ctx.strokeRect(size / 2 + (body[0]-cx)*s, size / 2 + (body[1]-cy)*s,
+      (body[2]-body[0])*s, (body[3]-body[1])*s)
+  }
   ctx.restore()
 }
 // Each frame is decoded once, cropped (with this target's box) to the tile size and released at
 // once: a decoded 4K frame is about 50 MB, a crop well under 1 MB.
 const crops = new Map<string, Promise<HTMLCanvasElement>>()
-watch(() => [props.readFrame, props.boxes], () => crops.clear())
+watch(() => [props.readFrame, props.boxes, props.bodies], () => crops.clear())
 function crop(fi: number, size: number) {
   const key = `${props.entry.objectId}:${fi}:${size}`
   let value = crops.get(key)
@@ -167,7 +182,7 @@ async function draw() {
     console.warn('[review.target_crop_failed]', { objectId: props.entry.objectId, error })
   } finally { if (serial === drawSerial) loading.value = false }
 }
-watch(() => [props.entry.objectId, props.entry.repeat, step.value, tile.value, props.readFrame, props.boxes], () => { void draw() }, { immediate: true })
+watch(() => [props.entry.objectId, props.entry.repeat, step.value, tile.value, props.readFrame, props.boxes, props.bodies], () => { void draw() }, { immediate: true })
 
 const answers: { value: TargetResult; label: string; hint?: string }[] = [
   { value: 'tail', label: '是，有尾巴' }, { value: 'head', label: '是，没尾巴' },

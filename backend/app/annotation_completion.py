@@ -38,7 +38,7 @@ def parse_rows(raw, info):
     return project_endpoints([normalize_tracking_row(r) for r in rows],width=info['width'],height=info['height'])
 
 
-def source(directory, uid, info, require_author=True, with_rows=False):
+def source(directory, uid, info, require_author=True, with_rows=False, *, workspace_override=None):
     """Effective frames of the saved workspace. The legacy submission path requires the
     last saver; reviewed export is gated by the annotation review instead."""
     from .tracking_restart import recover_directory
@@ -54,7 +54,7 @@ def source(directory, uid, info, require_author=True, with_rows=False):
     try:
         raw = tracker.read_text(encoding="utf-8") if tracker.exists() else ""
         try:
-            workspace = json.loads(
+            workspace = workspace_override if workspace_override is not None else json.loads(
                 (directory / "workspace_state.json").read_text(encoding="utf-8")
             )
         except FileNotFoundError:
@@ -79,6 +79,9 @@ def source(directory, uid, info, require_author=True, with_rows=False):
         "trackingHash": hashlib.sha256(raw.encode()).hexdigest(),
         "media": info,
     }
+    # Omit an empty extension so existing snapshots keep their original revision.
+    if workspace.get("bodyAnnotations"):
+        manifest["bodyAnnotations"] = workspace["bodyAnnotations"]
     try:
         rows = parse_rows(raw, info)
         policies=sorted({(r.get('reviewEvidence') or {}).get('endpointCheck',{}).get('associationPolicy') for r in rows} - {None})
@@ -146,6 +149,16 @@ def source(directory, uid, info, require_author=True, with_rows=False):
             for tail_id, canonical in aliases.items():
                 if is_deleted(workspace, fi, tail_id):
                     frames.get(fi, {}).pop(canonical, None)
+        for body in workspace.get("bodyAnnotations", []):
+            fi, oid = body["frameIndex"], body["objectId"]
+            head = frames.get(fi, {}).get(oid)
+            if head is None:
+                continue  # A deleted/absent head never creates an object or a known frame.
+            b = body["bbox"]
+            width, height = info["width"], info["height"]
+            pixels = [b["x"] * width / 100, b["y"] * height / 100,
+                      (b["x"] + b["width"]) * width / 100, (b["y"] + b["height"]) * height / 100]
+            head["bodyBbox"] = make_object(body, oid, pixels, info)["bbox"]
         for fi in workspace.get("deletedAnnotationFrames", []):
             if integer(fi, "已删除标注帧号") >= info["frameCount"]:
                 raise ValueError("已删除标注帧号越界")
@@ -158,6 +171,29 @@ def source(directory, uid, info, require_author=True, with_rows=False):
         return (w.digest(manifest), frames, rows) if with_rows else (w.digest(manifest), frames)
     except (ValueError, TypeError, KeyError, AttributeError) as e:
         raise w.ReviewError("INVALID_SOURCE", f"标注来源格式无效：{e}", 422) from e
+
+
+def covers_head(body, head):
+    return (body[0] <= head[0] and body[1] <= head[1]
+            and body[2] >= head[2] and body[3] >= head[3])
+
+
+def validate_body_edits(directory, previous, clean, info):
+    """Resolve new body boxes against the very same effective heads used for review."""
+    old = {(item["frameIndex"], item["objectId"]): item for item in previous.get("bodyAnnotations", [])}
+    edits = [(b["frameIndex"], b["objectId"]) for b in clean.get("bodyAnnotations", [])
+             if old.get((b["frameIndex"], b["objectId"])) != b]
+    if not edits:
+        return
+    # An unrelated point annotation is legal in an unfinished workspace and cannot anchor a body.
+    state = {**clean, "manualAnnotations": [o for o in clean["manualAnnotations"] if o.get("bbox")]}
+    points = {(o["frameIndex"], o["objectId"]) for o in clean["manualAnnotations"] if not o.get("bbox")}
+    _, frames = source(directory, None, info, require_author=False, workspace_override=state)
+    for fi, oid in edits:
+        obj = frames.get(fi, {}).get(oid)
+        if ((fi, oid) in points or not obj or "bodyBbox" not in obj
+                or not covers_head(obj["bodyBbox"], obj["bbox"])):
+            raise w.ReviewError("INVALID_BODY_ANCHOR", f"第 {fi+1} 帧目标 {oid} 的全身框须覆盖同帧的完整头框", 422)
 
 
 def make_object(obj, oid, box, info):

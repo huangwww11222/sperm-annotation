@@ -2,6 +2,7 @@ import { withRequestTimeout } from '../utils/browserCompat'
 import { notifyAuthExpired, tokenStore } from './http'
 import type { TrackingFrameResult } from '../types/annotation'
 import { validateTrackingResult } from '../annotation/trackingResult'
+import type { BodyProposal, PixelBox } from '../annotation/bodyCrop'
 
 const jsonRequest = async <T>(path: string, init: RequestInit = {}): Promise<T> => withRequestTimeout(30000, async (signal) => {
   const res = await fetch(`/api${path}`, {
@@ -254,6 +255,7 @@ export interface TrackWorkspaceState {
   expectedRevision?: number
   generationId?: string
   currentFrame?: number
+  bodyAnnotations?: import('../types/annotation').BodyAnnotation[]
   manualAnnotations?: unknown[]
   manualBaselines?: Array<{
     objectId: number
@@ -279,6 +281,10 @@ export interface TrackWorkspaceState {
 }
 
 export const trackApi = {
+  bodyProposal: (mediaId: string, frameIndex: number, head: PixelBox, otherHeads: PixelBox[], signal: AbortSignal) =>
+    jsonRequest<BodyProposal>(`/track/body-proposal/${encodeURIComponent(mediaId)}`, {
+      method: 'POST', body: JSON.stringify({ frameIndex, head, otherHeads }), signal,
+    }),
   headBox: (mediaId: string, frameIndex: number, x: number, y: number, signal?: AbortSignal) =>
     jsonRequest<{bbox:number[];confidence:number;frameIndex:number;width:number;height:number}>(`/track/head-box/${encodeURIComponent(mediaId)}`, {method:'POST', body:JSON.stringify({frameIndex,x,y}), signal}),
   async startPrelabel(mediaId: string, requestKey: string) {

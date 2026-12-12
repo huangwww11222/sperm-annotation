@@ -17,7 +17,7 @@ legacy_router = APIRouter(tags=["datasets"], route_class=LoggedRoute)
 
 class Selection(Model):
     finalVersionIds: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(
-        min_length=1, max_length=100
+        min_length=1, max_length=500
     )
 
 
@@ -25,11 +25,12 @@ Split = Literal["train", "val", "test"]
 
 
 class SplitOptions(Model):
+    boxTarget: Literal["head", "body"] = "head"
     splitRatio: float = Field(default=0.8, gt=0, lt=1, strict=True)
     # Omitted fields keep the legacy frame-order meaning for older clients and stored retries.
     splitMode: Literal["frame", "video"] = "frame"
     testRatio: float = Field(default=0.0, ge=0, lt=1, strict=True)
-    videoSplits: dict[str, Split] = Field(default_factory=dict, max_length=100)
+    videoSplits: dict[str, Split] = Field(default_factory=dict, max_length=500)
 
     @model_validator(mode="after")
     def _ratios(self):
@@ -40,7 +41,7 @@ class SplitOptions(Model):
         return self
 
 
-NEW_FIELDS = ("splitMode", "testRatio", "videoSplits", "includeSourceVideos")
+NEW_FIELDS = ("boxTarget", "splitMode", "testRatio", "videoSplits", "includeSourceVideos")
 
 
 def settings(body):

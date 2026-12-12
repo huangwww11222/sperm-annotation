@@ -7,7 +7,7 @@ import { trackApi, type TrackUploadResponse } from '../../api/trackApi'
 import { useAuth } from '../auth'
 import { annotationReviewApi } from '../../api/annotationReviewApi'
 import { useAnnotationReview } from '../annotationReview'
-import { annotationsByMedia, api, closedMediaFrontendIds, currentMediaId, deletedFrameObjects, deletedObjectIds, deletedTrackingIds, deletingMediaId, duplicateImport, fileInputRef, importError, isTrackingMedia, isVideoFile, mediaAssets, mediaDeleteError, mediaImportBusy, normalMotionSamples, objectDeletionBusy, packageImportReport, packageInputRef, pendingDeletion, pendingFeedback, pendingRestart, persistClosedMediaFrontendIds, saveQueues, saveTickets, segmentBusy, selectedMedia, selectedMediaId, selectedObjectId, showToast, statusMessage, submissionBusy, trackingErrors, trackingFeedbackBusy, trackingFeedbackEvents, trackingFramesByMedia, trackingJobs, trackingRestartBusy, videoDeletionHistory, videoInputRef, workspaceRestoring, workspaceViews, workspaceWrites } from './state'
+import { bodiesByMedia, annotationsByMedia, api, closedMediaFrontendIds, currentMediaId, deletedFrameObjects, deletedObjectIds, deletedTrackingIds, deletingMediaId, duplicateImport, fileInputRef, importError, isTrackingMedia, isVideoFile, mediaAssets, mediaDeleteError, mediaImportBusy, normalMotionSamples, objectDeletionBusy, packageImportReport, packageInputRef, pendingDeletion, pendingFeedback, pendingRestart, persistClosedMediaFrontendIds, saveQueues, saveTickets, segmentBusy, selectedMedia, selectedMediaId, selectedObjectId, showToast, statusMessage, submissionBusy, trackingErrors, trackingFeedbackBusy, trackingFeedbackEvents, trackingFramesByMedia, trackingJobs, trackingRestartBusy, videoDeletionHistory, videoInputRef, workspaceRestoring, workspaceViews, workspaceWrites } from './state'
 import { histories } from './history'
 import { cancelAnnotationGesture } from './editing'
 import { frameCache, pausePlayback } from './frames'
@@ -84,6 +84,7 @@ export const clearResetCache = (serverId:string, revision:number) => {
   const media=mediaAssets.value.find(m=>m.serverMediaId===serverId)
   if(!media)return
   const mid=media.id
+  bodiesByMedia.value = { ...bodiesByMedia.value, [mid]: [] }
   trackingJobs.delete(mid);rememberTracking(mid);delete trackingErrors.value[mid]
   cancelScheduledSave(mid)
   annotationsByMedia.value={...annotationsByMedia.value,[mid]:[]};trackingFramesByMedia.value[mid]=[]

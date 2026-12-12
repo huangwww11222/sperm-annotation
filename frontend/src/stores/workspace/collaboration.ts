@@ -4,7 +4,7 @@ import type { AnnotationObject } from '../../types/annotation'
 import { trackApi } from '../../api/trackApi'
 import { WorkspaceMergeConflict, sharedWorkspace, workspaceEqual, type MergeChoice, type WorkspaceDraft } from '../../annotation/workspaceWrites'
 import { useAuth } from '../auth'
-import { activeTool, annotationsByMedia, brightness, clone, collaborationBusy, collaborationErrors, contrast, currentFrame, currentMediaId, dedupeAnnotationObjects, deletedFrameObjects, deletedObjectIds, deletedTrackingIds, editingBlocked, type FrameDeletion, isObjectDeleted, isTrackingMedia, lastEditors, mediaAssets, messageOf, objectNameInput, remoteTracking, runtime, saveError, saveQueues, saveState, selectedMedia, selectedObjectId, trackingJobs, trackingMedia, videoDeletionHistory, workspaceGenerations, workspaceReadError, workspaceRestoring, workspaceWrites, zoom } from './state'
+import { activeTool, bodiesByMedia, annotationsByMedia, brightness, clone, collaborationBusy, collaborationErrors, contrast, currentFrame, currentMediaId, dedupeAnnotationObjects, deletedFrameObjects, deletedObjectIds, deletedTrackingIds, editingBlocked, type FrameDeletion, isObjectDeleted, isTrackingMedia, lastEditors, mediaAssets, messageOf, objectNameInput, remoteTracking, runtime, saveError, saveQueues, saveState, selectedMedia, selectedObjectId, trackingJobs, trackingMedia, videoDeletionHistory, workspaceGenerations, workspaceReadError, workspaceRestoring, workspaceWrites, zoom } from './state'
 import { histories, historyRevision } from './history'
 import { draggingObjectId, headBoxBusy, tempBbox } from './editing'
 import { buildWorkspaceState, cancelScheduledSave, draftSuppressed, rememberControls, workspaceSaveTimers } from './save'
@@ -18,7 +18,9 @@ export const savePersonalView=(mediaId:string)=>{
 }
 export const applySharedWorkspace=(mediaId:string,state:WorkspaceDraft)=>{
   const manual=(annotationsByMedia.value[mediaId]??[]).filter(o=>o.source==='manual')
-  if(workspaceEqual(manual,state.manualAnnotations??[]) && workspaceEqual(deletedObjectIds.value[mediaId]??[],state.deletedObjectIds??[]) && workspaceEqual(deletedFrameObjects.value[mediaId]??[],state.deletedFrameObjects??[]) && workspaceEqual([...(deletedTrackingIds.value[mediaId]??[])],state.deletedTrackingIds??[]))return
+  const oldBodies = bodiesByMedia.value[mediaId] ?? [], bodies = state.bodyAnnotations ?? []
+  const sameBodies = workspaceEqual(oldBodies, bodies)
+  if(sameBodies && workspaceEqual(manual,state.manualAnnotations??[]) && workspaceEqual(deletedObjectIds.value[mediaId]??[],state.deletedObjectIds??[]) && workspaceEqual(deletedFrameObjects.value[mediaId]??[],state.deletedFrameObjects??[]) && workspaceEqual([...(deletedTrackingIds.value[mediaId]??[])],state.deletedTrackingIds??[]))return
   // Undo restores whole-frame snapshots. A snapshot taken before this sync lacks the
   // colleague's boxes, so undoing it would delete their work on the next save.
   const frameOf=(o:{frameIndex?:number})=>o.frameIndex??0
@@ -27,6 +29,11 @@ export const applySharedWorkspace=(mediaId:string,state:WorkspaceDraft)=>{
   const after=new Map((clone(state.manualAnnotations??[]) as AnnotationObject[]).map(o=>[`${frameOf(o)}:${o.objectId}`,o]))
   const touched=new Set<number>()
   for(const key of new Set([...before.keys(),...after.keys()]))if(!workspaceEqual(before.get(key),after.get(key)))touched.add(Number(key.split(':')[0]))
+  if (!sameBodies) {
+    const key = (b: typeof bodies[number]) => `${b.frameIndex}:${b.objectId}`
+    const before = new Map(oldBodies.map(b => [key(b), b])), after = new Map(bodies.map(b => [key(b), b]))
+    for (const b of [...oldBodies, ...bodies]) if (!workspaceEqual(before.get(key(b)), after.get(key(b)))) touched.add(b.frameIndex)
+  }
   const oldFrameDeletions=deletedFrameObjects.value[mediaId]??[],newFrameDeletions=state.deletedFrameObjects??[]
   const has=(list:FrameDeletion[],d:FrameDeletion)=>list.some(x=>x.frameIndex===d.frameIndex&&x.objectId===d.objectId)
   for(const d of [...oldFrameDeletions,...newFrameDeletions])if(!has(oldFrameDeletions,d)||!has(newFrameDeletions,d))touched.add(d.frameIndex)
@@ -39,6 +46,7 @@ export const applySharedWorkspace=(mediaId:string,state:WorkspaceDraft)=>{
   historyRevision.value++
   runtime.workspaceRestoreInProgress=true
   try{
+    if (!sameBodies) bodiesByMedia.value = { ...bodiesByMedia.value, [mediaId]: bodies }
     deletedObjectIds.value[mediaId]=state.deletedObjectIds??[]
     deletedFrameObjects.value[mediaId]=state.deletedFrameObjects??[]
     deletedTrackingIds.value[mediaId]=new Set(state.deletedTrackingIds??[])

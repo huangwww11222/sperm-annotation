@@ -1,3 +1,4 @@
+import type { BodyCropItem, PixelBox } from '../annotation/bodyCrop'
 import { FrameCache } from '../annotation/frameCache'
 import type { FlowAnswer, FlowDifference, FlowItem, FlowRecheck, FlowMisses, FlowProgress, FlowTile } from '../flow/flowLogic'
 import { createRequestId, withRequestTimeout } from '../utils/browserCompat'
@@ -10,7 +11,11 @@ export interface FlowDetail {
   scan: { frame: number; width: number; height: number; points: number[][]; done: boolean }
   recheck: FlowRecheck | null; imported: boolean; differences?: FlowDifference[] | null
 }
+export interface FlowBodies {
+  runId: string; width: number; height: number; frameCount: number; scanFrame: number | null; items: BodyCropItem[]
+}
 export interface FlowExport {
+  boxTarget: 'head' | 'body';
   exportId: string; state: 'queued' | 'running' | 'ready' | 'failed'; completedFrames: number; totalFrames: number; videoCount: number; step: number
   counts: { train: number; val: number; sperm: number; ignore: number } | null; errorMessage: string | null; createdAt: string; downloadUrl: string | null
 }
@@ -73,9 +78,15 @@ export const flowApi = {
     request<{ key: string; answer: FlowAnswer; dropped: number[]; revision: number; progress: FlowProgress }>(`${media(id)}/answers/${encodeURIComponent(key)}`, 'PUT', body),
   saveScan: (id: string, body: { runId: string; points: number[][]; ms: number }) =>
     request<{ done: boolean; points: number[][]; progress: FlowProgress }>(media(id) + '/scan', 'PUT', body),
+  bodies: (id: string) => request<FlowBodies>(media(id) + '/body-boxes'),
+  saveBody: (id: string, runId: string, item: BodyCropItem, bbox: PixelBox | null) =>
+    request<{ bbox: PixelBox | null }>(
+      `${media(id)}/body-boxes/${item.frameIndex}/${encodeURIComponent(item.targetId)}`,
+      'PUT', { runId, bbox, previous: item.bbox },
+    ),
   misses: () => request<FlowMisses>('/misses'),
   exports: () => request<{ items: FlowExport[] }>('/exports'),
-  createExport: (body: { mediaIds: string[]; step: number; trainRatio?: number; includeSourceVideos?: boolean }, key: string) => request<FlowExport>('/exports', 'POST', body, key),
+  createExport: (body: { mediaIds: string[]; step: number; trainRatio?: number; includeSourceVideos?: boolean; boxTarget?: 'head' | 'body' }, key: string) => request<FlowExport>('/exports', 'POST', body, key),
   removeExport: (id: string) => request<{ deleted: boolean }>(`/exports/${id}`, 'DELETE'),
   strip: (id: string, run: string, key: string, view: FlowView) => image(`${media(id)}/strips/${encodeURIComponent(key)}?run=${encodeURIComponent(run)}&view=${view}`),
   scanImage: (id: string, run: string, view: FlowView) => image(`${media(id)}/scan-image?run=${encodeURIComponent(run)}&view=${view}`),

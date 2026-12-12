@@ -22,6 +22,7 @@ from threading import Lock
 import cv2
 import yaml
 
+from . import flow_bodies
 from . import flow_recheck, flow_store as store
 from .config import DATASET_EXPORT_DIR
 from .db import connect
@@ -87,7 +88,7 @@ def create(actor: int, key: str, body: dict) -> dict:
 def _job(row) -> dict:
     body, manifest = json.loads(row['request_json']), json.loads(row['manifest_json']) if row['manifest_json'] else None
     return {'exportId': row['id'], 'state': row['state'], 'completedFrames': row['completed_frames'], 'totalFrames': row['total_frames'],
-            'videoCount': len(body['mediaIds']), 'step': body['step'], 'counts': manifest['counts'] if manifest else None,
+            'videoCount': len(body['mediaIds']), 'step': body['step'], 'boxTarget': body.get('boxTarget', 'head'), 'counts': manifest['counts'] if manifest else None,
             'errorMessage': row['error_message'], 'createdAt': row['created_at'],
             'downloadUrl': f"/api/datasets/exports/flow/{row['id']}/download" if row['state'] == 'ready' else None}
 
@@ -122,7 +123,7 @@ def delete(eid: str, actor: int) -> dict:
     return {'deleted': True, 'exportId': eid}
 
 
-def _sources(c, media_ids: list[str]) -> list[dict]:
+def _sources(c, media_ids: list[str], include_boxes=False) -> list[dict]:
     """Only videos whose two passes are finished, with everything needed to label their frames."""
     out = []
     for media_id in media_ids:
@@ -136,12 +137,15 @@ def _sources(c, media_ids: list[str]) -> list[dict]:
                     'picked': store._picked(c, media_id, run['run_id']),
                     'answers': flow_recheck.final_answers(c, media_id, run['run_id']), 'imported': media['imported_json'] is not None,
                     'recheck': flow_recheck.stats(c, recheck) if recheck and recheck['state'] == 'done' else None})
+        if include_boxes:
+            source = out[-1]
+            record = store.record_of(media_id, source['runId'])
+            boxes = flow_bodies.saved(c, media_id, source['runId'])
+            source['bodyBoxes'] = flow_bodies.entries({
+                pair: boxes[pair] for pair, head in flow_bodies.anchors(record, source['answers'], scan)
+                if pair in boxes and flow_bodies.valid(boxes[pair], head, record)
+            })
     return out
-
-
-def _box(x: float, y: float, w: float, h: float, width: int, height: int) -> list[float] | None:
-    box = [max(0.0, x - w / 2), max(0.0, y - h / 2), min(float(width), x + w / 2), min(float(height), y + h / 2)]
-    return box if box[2] - box[0] >= 2 and box[3] - box[1] >= 2 else None
 
 
 def frame_labels(record: dict, source: dict, frame: int) -> tuple[list[dict], list[dict]]:
@@ -151,7 +155,7 @@ def frame_labels(record: dict, source: dict, frame: int) -> tuple[list[dict], li
     sperm, ignore = [], []
 
     def mask(reason, x, y, w, h, key=None):
-        box = _box(x, y, w, h, width, height)
+        box = flow_bodies.centered_box(x, y, w, h, width, height)
         if box:
             ignore.append({'targetId': key, 'reason': reason, 'bbox': [round(v, 2) for v in box]})
     for item in record['targets']:
@@ -163,11 +167,10 @@ def frame_labels(record: dict, source: dict, frame: int) -> tuple[list[dict], li
         if frame in rows:
             _, x, y, bw, bh = rows[frame]
             # A person saw at most nine frames of a long track; a frame next to a clicked-off one is not trusted either.
-            if answer['answer'] == 'yes' and not _doubtful(item, answer['dropped'], frame):
-                box = _box(x, y, bw, bh, width, height)
-                if box:
-                    sperm.append({'targetId': item['id'], 'bbox': [round(v, 2) for v in box]})
-            else:
+            box = flow_bodies.head_box(record, item, answer, frame, rows[frame])
+            if box:
+                sperm.append({'targetId': item['id'], 'bbox': box})
+            elif answer['answer'] != 'yes' or flow_bodies.doubtful(item, answer['dropped'], frame):
                 mask('unclear' if answer['answer'] == 'unsure' else 'clicked_off', x, y, bw * 1.3, bh * 1.3, item['id'])
             continue
         # It must be here, but was not found: never let it become background.
@@ -188,15 +191,6 @@ def frame_labels(record: dict, source: dict, frame: int) -> tuple[list[dict], li
             if row[0] == frame:
                 mask('faint', row[1], row[2], row[3], row[4])
     return sperm, ignore
-
-
-def _doubtful(item: dict, dropped: list[int], frame: int) -> bool:
-    if not dropped:
-        return False
-    if frame in item['shown']:
-        return frame in dropped
-    below, above = [f for f in item['shown'] if f < frame], [f for f in item['shown'] if f > frame]
-    return bool((below and below[-1] in dropped) or (above and above[0] in dropped))
 
 
 def _splits(sources: list[dict], ratio: float) -> tuple[dict[str, str], str]:
@@ -228,7 +222,9 @@ def run(eid: str) -> None:
             if not row or row['state'] != 'queued':
                 return
             body = json.loads(row['request_json'])
-            sources = _sources(c, body['mediaIds'])
+            box_target = body.get('boxTarget', 'head')
+            include_boxes = box_target == 'body' or body.get('includeSourceVideos', False)
+            sources = _sources(c, body['mediaIds'], include_boxes)
             c.execute("UPDATE flow_exports SET state='running',updated_at=? WHERE id=?", (now(), eid))
         work.mkdir(parents=True, exist_ok=False)
         splits, split_by = _splits(sources, body['trainRatio'])
@@ -238,7 +234,7 @@ def run(eid: str) -> None:
             frames = [f for f in range(0, record['frameCount'], body['step']) if not (source['scanned'] and f == record['scanFrame'])]
             plan.append((source, record, frames))
         total = sum(len(frames) for _, _, frames in plan)
-        manifest = {'schemaVersion': 1, 'kind': 'microfluidic', 'exportId': eid, 'createdAt': now(), 'step': body['step'], 'splitBy': split_by,
+        manifest = {'schemaVersion': 1, 'kind': 'microfluidic', 'boxTarget': box_target, 'exportId': eid, 'createdAt': now(), 'step': body['step'], 'splitBy': split_by,
                     'classNames': ['sperm'], 'counts': {'train': 0, 'val': 0, 'sperm': 0, 'ignore': 0}, 'sources': [], 'samples': []}
         table = io.StringIO()
         writer = csv.writer(table)
@@ -251,6 +247,7 @@ def run(eid: str) -> None:
                 raise ReviewError('SOURCE_VIDEO_MISSING', f'「{media_id}」的原始视频不存在', 404)
             if compute_file_sha256(video) != record['sha256']:
                 raise ReviewError('SOURCE_VIDEO_CHANGED', f'「{media_id}」的原始视频已变化，请重新找目标')
+            boxes = {(item['targetId'], item['frameIndex']): item['bbox'] for item in source.get('bodyBoxes', [])}
             split, wanted, exported = splits[media_id], set(frames), []
             for index, image in enumerate(read_frames(video, record['frameCount'])):
                 if index not in wanted:
@@ -258,6 +255,13 @@ def run(eid: str) -> None:
                 if image.shape[1] != record['width'] or image.shape[0] != record['height']:
                     raise ReviewError('SOURCE_DIMENSIONS_CHANGED', f'「{media_id}」的画面尺寸和找目标时不同')
                 sperm, ignore = frame_labels(record, source, index)
+                if box_target == 'body':
+                    for item in sperm:
+                        full = boxes.get((item['targetId'], index))
+                        if full is None:
+                            raise ReviewError('INCOMPLETE_FLOW_BODY',
+                                              f"「{media_id}」第 {index + 1} 帧目标 {item['targetId']} 缺少全身框", 422)
+                        item['headBbox'], item['bbox'] = item['bbox'], full
                 stem = f'{eid}__v{number:03d}__frame_{index:06d}'
                 for kind, suffix in (('images', 'jpg'), ('labels', 'txt'), ('ignore', 'json')):
                     (work / kind / split).mkdir(parents=True, exist_ok=True)
@@ -305,7 +309,7 @@ def run(eid: str) -> None:
                 (work / entry['targetsFile']).write_text(packed(record), encoding='utf-8')
                 own = {item['id'] for item in record['targets']}
                 (work / 'judgements' / f'v{number:03d}.json').write_text(packed({
-                    'picked': sorted(source['picked'] & own), 'scanned': source['scanned'],
+                    'picked': sorted(source['picked'] & own), 'scanned': source['scanned'], 'bodyBoxes': source.get('bodyBoxes', []),
                     'answers': {key: {'answer': a['answer'], 'dropped': a['dropped']} for key, a in source['answers'].items()}}), encoding='utf-8')
         manifest['misses'] = store.misses(body['mediaIds'])
         (work / 'data.yaml').write_text('# 解压后将 data.yaml 的绝对路径传给 YOLO。\n' + yaml.safe_dump({'train': 'images/train', 'val': 'images/val' if manifest['counts']['val'] else 'images/train', 'nc': 1, 'names': {0: 'sperm'}}, allow_unicode=True, sort_keys=False), encoding='utf-8')
@@ -319,7 +323,7 @@ def run(eid: str) -> None:
         summary = {key: manifest[key] for key in ('counts', 'splitBy', 'misses')}
         with closing(connect()) as c, c:
             c.execute('BEGIN IMMEDIATE')
-            fresh = _sources(c, body['mediaIds'])  # Someone may have changed an answer meanwhile.
+            fresh = _sources(c, body['mediaIds'], include_boxes)  # Someone may have changed an answer meanwhile.
             if packed([{**s, 'picked': sorted(s['picked'])} for s in fresh]) != packed([{**s, 'picked': sorted(s['picked'])} for s in sources]):
                 raise ReviewError('FLOW_CHANGED', '导出过程中判定有改动，请重新导出')
             partial.replace(_path(eid))

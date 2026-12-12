@@ -4,7 +4,7 @@ import { hitHandle, moveBox, resizeBox, type Box } from '../../annotation/geomet
 import type { AnnotationObject, AnnotationTool } from '../../types/annotation'
 import { trackApi } from '../../api/trackApi'
 import { useAuth } from '../auth'
-import { activeTool, annotationHitRef, annotationsByMedia, currentFrame, currentMediaId, currentObjects, currentTime, deletedFrameObjects, deletedTrackingIds, dragPreview, editingBlocked, getNextObjectId, isAiBusy, isVideo, lastPausedContext, mediaAssets, objectNameInput, pausedAnomalies, runtime, selectedMedia, selectedObject, selectedObjectId, showToast, statusMessage, zoom } from './state'
+import { activeTool, annotationHitRef, bodiesByMedia, frameBodies, annotationsByMedia, currentFrame, currentMediaId, currentObjects, currentTime, deletedFrameObjects, deletedTrackingIds, dragPreview, editingBlocked, getNextObjectId, isAiBusy, isVideo, lastPausedContext, mediaAssets, objectNameInput, pausedAnomalies, runtime, selectedMedia, selectedObject, selectedObjectId, showToast, statusMessage, zoom } from './state'
 import { snapshotUndo } from './history'
 import { scheduleWorkspaceStateSave } from './save'
 import { cancelExtend, extendAt } from './prelabel'
@@ -65,10 +65,11 @@ export const addObject = (point: { x: number; y: number }, bbox?: { x: number; y
 }
 
 const toolLabel = (tool: AnnotationTool) =>
-  tool === 'smart' ? '标注' : tool === 'head' ? '点选头部' : tool === 'select' ? '选择框' : tool === 'point' ? '点标注' : '框标注'
+  tool === 'body' ? '全身框' : tool === 'smart' ? '标注' : tool === 'head' ? '点选头部' : tool === 'select' ? '选择框' : tool === 'point' ? '点标注' : '框标注'
 
 export const selectTool = (tool: AnnotationTool) => {
   if (editingBlocked.value) return
+  cancelAnnotationGesture()
   activeTool.value = tool
   statusMessage.value = isVideo.value
     ? `已切换到${toolLabel(tool)} · 当前第 ${currentFrame.value + 1} 帧`
@@ -115,7 +116,7 @@ export const createHeadBox = async (point: {x:number;y:number}, creationKey?:str
 export const onStageClick = (event: MouseEvent) => {
   if (editingBlocked.value) return
   // The combined tool decides click versus drag on pointer up.
-  if (activeTool.value === 'smart') { hitExisting = false; event.preventDefault(); return }
+  if (activeTool.value === 'smart' || activeTool.value === 'body') { hitExisting = false; event.preventDefault(); return }
   if (activeTool.value === 'head') { event.preventDefault(); void createHeadBox(getStagePoint(event)); return }
   // 如果本次按下命中了已有框，跳过 click（防止添加新点标注覆盖选中）
   if (hitExisting) { hitExisting = false; return }
@@ -149,6 +150,31 @@ let resizeHandle: 'nw' | 'ne' | 'sw' | 'se' | null = null
 let hitExisting = false // 标记本次按下命中了已有框，用于阻止后续 click 事件
 
 const pointInBbox = (px: number, py: number, b: Box) => px >= b.x && px <= b.x+b.width && py >= b.y && py <= b.y+b.height
+// The body belongs to an existing head on this source frame. A redraw replaces only this box.
+export const setSelectedBody = (bbox: Box | null) => writeBody(selectedObject.value, bbox)
+export const writeBody = (head: AnnotationObject | null | undefined, bbox: Box | null) => {
+  const mid = currentMediaId.value, frameIndex = currentFrame.value
+  if (editingBlocked.value || !selectedMedia.value?.serverMediaId || !head?.bbox || !head.objectId) return
+  if (bbox && !containsHead(bbox, head.bbox)) {
+    showToast('请让全身框包含选中的完整头框，并延伸到尾尖', 'info')
+    return false
+  }
+  const objectId = head.objectId
+  const previous = frameBodies.value.get(objectId) ?? null
+  if (JSON.stringify(previous) === JSON.stringify(bbox)) return true
+  snapshotUndo()
+  const next = (bodiesByMedia.value[mid] ?? []).filter(b => b.frameIndex !== frameIndex || b.objectId !== objectId)
+  if (bbox) next.push({ frameIndex, objectId, source: 'manual', bbox: { ...bbox } })
+  bodiesByMedia.value = { ...bodiesByMedia.value, [mid]: next }
+  scheduleWorkspaceStateSave(mid)
+  return true
+}
+const containsHead = (outer: Box, head: Box) => {
+  const epsilon = 1e-8
+  return outer.x <= head.x + epsilon && outer.y <= head.y + epsilon
+    && outer.x + outer.width + epsilon >= head.x + head.width
+    && outer.y + outer.height + epsilon >= head.y + head.height
+}
 export const onBboxDown = (event: PointerEvent) => {
   if (editingBlocked.value || activeTool.value === 'head' || event.button !== 0) return
   event.preventDefault(); event.stopPropagation()
@@ -157,6 +183,12 @@ export const onBboxDown = (event: PointerEvent) => {
   const stage = annotationHitRef.value
   stage?.setPointerCapture(event.pointerId)
   const point = getStagePoint(event), rect = stage!.getBoundingClientRect()
+  if (activeTool.value === 'body') {
+    const head = [...currentObjects.value].reverse().find(o => o.bbox && pointInBbox(point.x, point.y, o.bbox))
+    if (head) selectObject(head.id)
+    cancelAnnotationGesture()
+    return
+  }
   const selected = currentObjects.value.find(o => o.id === selectedObjectId.value)
   const handle = selected?.bbox ? hitHandle(point.x, point.y, selected.bbox, rect.width, rect.height) : null
   const hit = handle ? selected : [...currentObjects.value].reverse().find(o => o.bbox && pointInBbox(point.x, point.y, o.bbox))
@@ -207,6 +239,11 @@ export const onBboxUp = (event: PointerEvent) => {
 export const nudgeSelected = (dx: number, dy: number) => {
   const obj = selectedObject.value, media = selectedMedia.value
   if (editingBlocked.value || isInteracting() || !obj?.bbox || !media?.width || !media.height) return
+  if (activeTool.value === 'body') {
+    const body = frameBodies.value.get(obj.objectId!)
+    if (body) setSelectedBody(moveBox(body, dx/media.width*100, dy/media.height*100))
+    return
+  }
   const bbox = moveBox(obj.bbox, dx/media.width*100, dy/media.height*100)
   if (JSON.stringify(bbox) === JSON.stringify(obj.bbox)) return
   snapshotUndo()
@@ -236,6 +273,8 @@ export const removeObject = (objectId: string) => {
   const mediaId = currentMediaId.value, frameIndex = currentFrame.value
   annotationsByMedia.value = { ...annotationsByMedia.value, [mediaId]: (annotationsByMedia.value[mediaId] ?? []).filter(o => !((o.frameIndex ?? 0) === frameIndex && (target.objectId != null ? o.objectId === target.objectId : o.id === objectId))) }
   if (target.objectId != null) {
+    bodiesByMedia.value = { ...bodiesByMedia.value, [mediaId]: (bodiesByMedia.value[mediaId] ?? [])
+      .filter(b => b.frameIndex !== frameIndex || b.objectId !== target.objectId) }
     deletedFrameObjects.value[mediaId] = [...(deletedFrameObjects.value[mediaId] ?? []).filter(d => !(d.objectId === target.objectId && d.frameIndex === frameIndex)), { objectId: target.objectId, frameIndex }]
   } else {
     if (!deletedTrackingIds.value[mediaId]) deletedTrackingIds.value[mediaId] = new Set()
@@ -296,6 +335,9 @@ export const clearSelection = () => {
 }
 
 export const setupEditingWatchers = () => {
+  watch([currentMediaId, currentFrame, editingBlocked, selectedObjectId], () => {
+    if (activeTool.value === 'body') cancelAnnotationGesture()
+  }, {flush:'sync'})
   watch([currentMediaId, currentFrame, activeTool, editingBlocked, annotationsByMedia, () => useAuth().user.value?.id], cancelHeadBox, {flush:'sync'})
   watch([currentMediaId, currentFrame, editingBlocked, () => useAuth().user.value?.id], cancelExtend, {flush:'sync'})
 }

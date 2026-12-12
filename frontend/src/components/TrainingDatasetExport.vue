@@ -9,6 +9,7 @@ const emit = defineEmits<{ open: [value: boolean]; busy: [value: boolean] }>()
 const opened = ref(false), busy = ref(false), error = ref('')
 const summary = ref<ExportSummary | null>(null), job = ref<ExportJob | null>(null)
 const format = ref<ExportSettings['format']>('yolo'), splitRatio = ref(.7), testRatio = ref(.15)
+const boxTarget = ref<'head' | 'body'>('head')
 const splitMode = ref<'video' | 'frame'>('video'), includeVideos = ref(true)
 // The other videos of this package, chosen before this dialog opens.
 const extraIds = ref<string[]>(props.extraVersionIds ?? []), overrides = ref<Record<string, DatasetSplit>>({})
@@ -22,8 +23,8 @@ const preset = computed({
 const percent = (x: number) => `${Math.round(x * 100)}%`
 const ids = computed(() => [props.finalVersionId, ...extraIds.value])
 const splitOptions = computed<SplitOptions>(() => splitMode.value === 'frame'
-  ? { splitRatio: splitRatio.value, splitMode: 'frame' }
-  : { splitRatio: splitRatio.value, splitMode: 'video', testRatio: testRatio.value, videoSplits: Object.fromEntries(Object.entries(overrides.value).filter(([id]) => ids.value.includes(id))) })
+  ? { boxTarget: boxTarget.value, splitRatio: splitRatio.value, splitMode: 'frame' }
+  : { boxTarget: boxTarget.value, splitRatio: splitRatio.value, splitMode: 'video', testRatio: testRatio.value, videoSplits: Object.fromEntries(Object.entries(overrides.value).filter(([id]) => ids.value.includes(id))) })
 const videoName = (id: string) => props.names?.[id] || (id === props.finalVersionId ? props.mediaName : id)
 const videoCount = (split: DatasetSplit) => summary.value?.videos?.filter(v => v.split === split).length || 0
 const dialog = ref<HTMLElement | null>(null)
@@ -84,6 +85,7 @@ function setOverride(id: string, value: string) {
 async function open() {
   if (props.disabled || busy.value) return
   opened.value = true; error.value = ''; planError.value = ''; busy.value = true
+  if (!intent.value) boxTarget.value = 'head'
   try {
     try {
       const stored = JSON.parse(localStorage.getItem(storageKey.value) || 'null')
@@ -92,6 +94,7 @@ async function open() {
     } catch (e) { console.warn('[dataset.restore_failed]', e) }
     if (intent.value) {
       const saved = intent.value.settings
+      boxTarget.value = saved.boxTarget ?? 'head'
       format.value = saved.format; splitMode.value = saved.splitMode || 'frame'
       splitRatio.value = saved.splitRatio; testRatio.value = saved.testRatio || 0
       overrides.value = { ...(saved.videoSplits || {}) }
@@ -164,7 +167,7 @@ async function download() {
     job.value = current
     if (current.state !== 'ready' || !current.downloadUrl) return
     const link = document.createElement('a'), count = intent.value?.settings.finalVersionIds.length || 1
-    link.href = current.downloadUrl; link.download = `${props.mediaName}${count > 1 ? `等${count}个视频` : ''}-训练数据集-${current.exportId}.zip`
+    link.href = current.downloadUrl; link.download = `${props.mediaName}${count > 1 ? `等${count}个视频` : ''}-训练数据集-${intent.value?.settings.boxTarget === 'body' ? '全身' : '头部'}-${current.exportId}.zip`
     link.click()
   } catch (e) { fail(e, 'download') }
   finally { busy.value = false }
@@ -212,6 +215,11 @@ onUnmounted(() => { alive = false; stopPolling(); emit('open', false); emit('bus
           </div>
           <template v-if="summary">
             <div class="training-export-options">
+              <label class="training-export-field">训练框
+                <select v-model="boxTarget" aria-label="训练框范围" :disabled="busy || working || !!error">
+                  <option value="head">精子头部</option><option value="body">精子全身（头至尾尖）</option>
+                </select>
+              </label>
               <label class="training-export-field">格式
                 <select v-model="format" aria-label="数据集格式" :disabled="busy || working || !!error">
                   <option value="yolo">YOLO</option>

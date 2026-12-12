@@ -178,7 +178,7 @@ def eligible(c, ids):
     return versions
 
 
-def snapshots(c, ids):
+def snapshots(c, ids, box_target="head"):
     versions = eligible(c, ids)
     classes = set()
     total_objects = empty_frames = 0
@@ -200,6 +200,19 @@ def snapshots(c, ids):
         # snapshots without the mark (older ones, videos without a prelabel) keep every frame.
         if any(frame.get("checked") for frame in frames):
             frames = [frame for frame in frames if frame.get("checked")]
+        if box_target == "body":
+            from .annotation_completion import covers_head
+            from .annotation_review import verdicts
+            answers = verdicts(c, media["media_id"]) if "directFrames" in v else {}
+            for frame in frames:
+                for obj in frame["objects"]:
+                    if answers.get(obj["objectId"]) == "unsure":
+                        continue
+                    head, body_box = obj["bbox"], obj.get("bodyBbox")
+                    if not body_box or not covers_head(body_box, head):
+                        raise ReviewError("INCOMPLETE_BODY_ANNOTATION",
+                                          f"「{media['media_id']}」第 {frame['frameIndex'] + 1} 帧目标 {obj['objectId']} "
+                                          "缺少覆盖完整头部的全身框，请补画并重新审查", 422)
         for frame in frames:
             if not frame["objects"]:
                 empty_frames += 1
@@ -255,7 +268,7 @@ def snapshots(c, ids):
 def preview(ids, body=None):
     with closing(connect()) as c:
         c.execute("BEGIN")
-        versions, summary = snapshots(c, ids)
+        versions, summary = snapshots(c, ids, (body or {}).get("boxTarget", "head"))
         if body is None:
             return summary
         return {**summary, **split_plan(versions, body)}
@@ -278,7 +291,7 @@ def create(actor, key, body):
             return status(old["id"], actor)
         from .annotation_export import authorize
         authorize(c, body["finalVersionIds"], actor)
-        versions, summary = snapshots(c, body["finalVersionIds"])
+        versions, summary = snapshots(c, body["finalVersionIds"], body.get("boxTarget", "head"))
         unknown = set(body.get("videoSplits") or {}) - set(body["finalVersionIds"])
         if unknown:
             raise ReviewError("INVALID_VIDEO_SPLIT", "手动划分包含未选择的视频", 422)
@@ -530,6 +543,7 @@ def build_package(eid, body, versions, summary, work, audit_snapshot, audit_sha,
     include_videos = body.get("includeSourceVideos", False)
     manifest = {
         "schemaVersion": 2,
+        "boxTarget": body.get("boxTarget", "head"),
         "sourceSystemId": audit_snapshot["sourceSystemId"],
         "auditReference": audit.reference(audit_snapshot, audit_sha),
         "exportId": eid,
@@ -660,7 +674,8 @@ def build_package(eid, body, versions, summary, work, audit_snapshot, audit_sha,
                 kept = []
                 for obj in frame["objects"]:
                     if answers.get(obj["objectId"]) == "unsure":
-                        sample["ignore"].append({"objectId": obj["objectId"], "bbox": obj["bbox"]})
+                        ignore_box = obj.get("bodyBbox", obj["bbox"]) if manifest["boxTarget"] == "body" else obj["bbox"]
+                        sample["ignore"].append({"objectId": obj["objectId"], "bbox": ignore_box})
                     else:
                         kept.append(obj)
                 sample["objectCount"] = len(kept)
@@ -690,7 +705,7 @@ def build_package(eid, body, versions, summary, work, audit_snapshot, audit_sha,
                             else None,
                         }
                     )
-                    x1, y1, x2, y2 = obj["bbox"]
+                    x1, y1, x2, y2 = obj["bodyBbox"] if manifest["boxTarget"] == "body" else obj["bbox"]
                     bw, bh = x2 - x1, y2 - y1
                     cid = class_ids[obj["classKey"]]
                     lines.append(
@@ -748,7 +763,7 @@ def build_package(eid, body, versions, summary, work, audit_snapshot, audit_sha,
         provenance = work / "provenance"
         provenance.mkdir(exist_ok=True)
         (provenance / f"{v['final']['id']}.json").write_text(
-            packed({"finalVersionId": v["final"]["id"], "frames": v["frames"], "decisionRecords": v['decisionRecords']}),
+            packed({"finalVersionId": v["final"]["id"], "frames": v.get("directFrames", v["frames"]), "decisionRecords": v['decisionRecords']}),
             encoding="utf-8",
         )
     if body["format"] != "coco":
@@ -780,6 +795,7 @@ def build_package(eid, body, versions, summary, work, audit_snapshot, audit_sha,
     (work / "README.md").write_text(
         """# 已完成审查与对比确认的训练数据集
 
+训练框范围见 manifest.json 的 boxTarget（head 为头部，body 为全身）。
 图片来自原始视频；标签仅来自导出清单中的最终版本，未修改对象沿用 A，空帧保留空标签。
 YOLO 标签为 class_id cx cy w h，坐标按实际图像尺寸归一化，类别编号从 0 开始。
 解压整个 ZIP 后，向 YOLO 传入本目录下 data.yaml 的绝对路径；无需访问导出服务器的目录。
@@ -819,7 +835,7 @@ def run(eid):
                 return
             body = json.loads(row["request_json"])
             stamps = source_stamps(c, body["finalVersionIds"])
-            versions, summary = snapshots(c, body["finalVersionIds"])
+            versions, summary = snapshots(c, body["finalVersionIds"], body.get("boxTarget", "head"))
             c.execute(
                 "UPDATE training_exports SET state='running',updated_at=? WHERE id=?",
                 (now(), eid),

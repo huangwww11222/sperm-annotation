@@ -4,7 +4,7 @@ import type { AnnotationObject } from '../../types/annotation'
 import { trackApi } from '../../api/trackApi'
 import { WorkspaceMergeConflict, type WorkspaceDraft } from '../../annotation/workspaceWrites'
 import { useAuth } from '../auth'
-import { activeTool, annotationsByMedia, anomalyFrames, anomalyObjectIds, anomalyPanelVisible, brightness, collaborationErrors, contrast, currentFrame, currentMediaId, currentTime, dedupeAnnotationObjects, deletedFrameObjects, deletedObjectIds, deletedTrackingIds, exactFrameLoading, frameError, frameInput, isObjectDeleted, isVideo, lastPausedContext, maxFrameIndex, mediaAssets, messageOf, normalMotionSamples, objectDeletionError, objectNameInput, pausedAnomalies, pendingDeletion, pendingFeedback, pendingRestart, runtime, saveError, saveQueues, saveState, selectedMediaId, selectedObjectId, showToast, trackingErrors, trackingFeedbackError, trackingFeedbackEvents, trackingFinishedByMedia, type TrackingJob, trackingJobs, trackingMedia, trackingProgressByMedia, trackingRestartBusy, trackingRestartError, trackingRestartStorageWarning, trackingStatusByMedia, trackingWarningSummary, videoDeletionHistory, videoDuration, videoFps, videoRef, workspaceGenerations, workspaceReadError, workspaceRestoring, workspaceWrites, zoom } from './state'
+import { activeTool, bodiesByMedia, annotationsByMedia, anomalyFrames, anomalyObjectIds, anomalyPanelVisible, brightness, collaborationErrors, contrast, currentFrame, currentMediaId, currentTime, dedupeAnnotationObjects, deletedFrameObjects, deletedObjectIds, deletedTrackingIds, exactFrameLoading, frameError, frameInput, isObjectDeleted, isVideo, lastPausedContext, maxFrameIndex, mediaAssets, messageOf, normalMotionSamples, objectDeletionError, objectNameInput, pausedAnomalies, pendingDeletion, pendingFeedback, pendingRestart, runtime, saveError, saveQueues, saveState, selectedMediaId, selectedObjectId, showToast, trackingErrors, trackingFeedbackError, trackingFeedbackEvents, trackingFinishedByMedia, type TrackingJob, trackingJobs, trackingMedia, trackingProgressByMedia, trackingRestartBusy, trackingRestartError, trackingRestartStorageWarning, trackingStatusByMedia, trackingWarningSummary, videoDeletionHistory, videoDuration, videoFps, videoRef, workspaceGenerations, workspaceReadError, workspaceRestoring, workspaceWrites, zoom } from './state'
 import { histories, historyRevision } from './history'
 import { cancelAnnotationGesture, tempBbox } from './editing'
 import { frameCache, frameToTime, loadExactFrame, prefetchClip, requestedFrame, revokeExactFrameUrl, stopFallbackPlayback, videoPlaybackFallback } from './frames'
@@ -60,6 +60,7 @@ const restoreWorkspaceState = async (mediaId: string, isCurrent: () => boolean):
     try{personal=JSON.parse(sessionStorage.getItem(viewKey(mediaId))||'null')??personal}catch{}
     state={...state,...personal}
     workspaceReadError.value = ''
+    bodiesByMedia.value = { ...bodiesByMedia.value, [mediaId]: collaborationErrors.value[mediaId]?.local.bodyAnnotations ?? state.bodyAnnotations ?? [] }
     deletedObjectIds.value[mediaId] = state.deletedObjectIds ?? []
     deletedFrameObjects.value[mediaId] = state.deletedFrameObjects ?? []
     normalMotionSamples.value[mediaId] = state.normalMotionSamples ?? []

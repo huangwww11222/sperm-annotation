@@ -5,7 +5,7 @@ import { trackApi, type PrelabelSummary } from '../../api/trackApi'
 import { createRequestId } from '../../utils/browserCompat'
 import { useAuth } from '../auth'
 import {
-  annotationsByMedia, currentFrame, currentMediaId, deletedFrameObjects, deletedObjectIds, editingBlocked, getNextObjectId, isObjectDeleted, maxFrameIndex, mediaAssets,
+  annotationsByMedia, bodiesByMedia, currentFrame, currentMediaId, deletedFrameObjects, deletedObjectIds, editingBlocked, getNextObjectId, isObjectDeleted, maxFrameIndex, mediaAssets,
   messageOf, objectNameInput, runtime, selectedObjectId, showToast, statusMessage, trackingFinishedByMedia,
   trackingMedia, trackingProgressByMedia, trackingResultState, trackingStatusByMedia,
 } from './state'
@@ -300,6 +300,9 @@ export const splitTrack = (objectId: number, frame: number) => {
     return { ...item, id: creationId, creationId, objectId: next, name, source: 'manual' as const }
   })
   // AI boxes of the old ID are retired frame by frame; manual ones simply move to the new target.
+  const movedFrames = new Set(later.map(o => o.frameIndex ?? 0))
+  bodiesByMedia.value = { ...bodiesByMedia.value, [mediaId]: (bodiesByMedia.value[mediaId] ?? []).map(b =>
+    b.objectId === objectId && movedFrames.has(b.frameIndex) ? { ...b, objectId: next } : b) }
   const retired = later.filter((item) => item.source !== 'manual').map((item) => ({ objectId, frameIndex: item.frameIndex ?? 0 }))
   annotationsByMedia.value = { ...annotationsByMedia.value, [mediaId]: [...objects.filter((item) => !moved.has(item.id)), ...copies] }
   if (retired.length) {

@@ -1,13 +1,13 @@
 // 本帧撤销/重做栈。
 import { computed, ref } from 'vue'
-import type { AnnotationObject } from '../../types/annotation'
-import { annotationsByMedia, canUndoVideoDeletion, clone, currentFrame, currentMediaId, currentObjects, deletedFrameObjects, deletedObjectIds, deletedTrackingIds, editingBlocked, type FrameDeletion, lastPausedContext, pausedAnomalies, runtime, selectedObjectId, statusMessage, videoDeletionHistory } from './state'
+import type { AnnotationObject, BodyAnnotation } from '../../types/annotation'
+import { bodiesByMedia, annotationsByMedia, canUndoVideoDeletion, clone, currentFrame, currentMediaId, currentObjects, deletedFrameObjects, deletedObjectIds, deletedTrackingIds, editingBlocked, type FrameDeletion, lastPausedContext, pausedAnomalies, runtime, selectedObjectId, statusMessage, videoDeletionHistory } from './state'
 import { cancelHeadBox, isInteracting } from './editing'
 import { rememberControls, scheduleWorkspaceStateSave } from './save'
 import { applyVideoDeletion, undoVideoObjectDeletion } from './trackingActions'
 import { dropUndoneTrackAdd, latestTrackAdd, redoTrackAdd, undoTrackAdd } from './prelabel'
 
-type HistoryState = { objects: AnnotationObject[]; deleted: string[]; frameDeleted: FrameDeletion[]; sequence: number; pause?: { items: typeof pausedAnomalies.value; context: typeof lastPausedContext.value } }
+type HistoryState = { bodies: BodyAnnotation[]; objects: AnnotationObject[]; deleted: string[]; frameDeleted: FrameDeletion[]; sequence: number; pause?: { items: typeof pausedAnomalies.value; context: typeof lastPausedContext.value } }
 export const histories = new Map<string, { undo: HistoryState[]; redo: HistoryState[] }>()
 export const historyRevision = ref(0)
 const history = () => {
@@ -16,6 +16,7 @@ const history = () => {
   return histories.get(key)!
 }
 const captureHistory = (): HistoryState => ({
+  bodies: clone((bodiesByMedia.value[currentMediaId.value] ?? []).filter(b => b.frameIndex === currentFrame.value)),
   objects: JSON.parse(JSON.stringify(currentObjects.value)),
   deleted: [...(deletedTrackingIds.value[currentMediaId.value] ?? [])],
   frameDeleted: clone(deletedFrameObjects.value[currentMediaId.value] ?? []),
@@ -33,6 +34,7 @@ export const canUndo = computed(() => { void historyRevision.value; const add = 
 export const canRedo = computed(() => { void historyRevision.value; return history().redo.length > 0 || !!videoDeletionHistory.value[currentMediaId.value]?.undone || !!latestTrackAdd(currentMediaId.value)?.undone })
 const restoreHistory = (state: HistoryState) => {
   const mid = currentMediaId.value, fi = currentFrame.value
+  bodiesByMedia.value = { ...bodiesByMedia.value, [mid]: [...(bodiesByMedia.value[mid] ?? []).filter(b => b.frameIndex !== fi), ...state.bodies] }
   const affected = new Set([...currentObjects.value, ...state.objects].map(o => o.id))
   const rest = (annotationsByMedia.value[mid] ?? []).filter(o => (o.frameIndex ?? 0) !== fi)
   annotationsByMedia.value = { ...annotationsByMedia.value, [mid]: [...rest, ...state.objects.filter(o => !deletedObjectIds.value[mid]?.includes(o.objectId!))] }

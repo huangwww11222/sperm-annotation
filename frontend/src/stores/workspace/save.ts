@@ -4,7 +4,7 @@ import { computed, watch } from 'vue'
 import type { AnnotationObject, MediaAsset } from '../../types/annotation'
 import { WorkspaceMergeConflict, sharedWorkspace, mergeWorkspace, workspaceEqual, alignWorkspaceIds, type WorkspaceDraft } from '../../annotation/workspaceWrites'
 import { useAuth } from '../auth'
-import { activeTool, annotationsByMedia, anomalyFrames, brightness, clone, collaborationErrors, contrast, currentFrame, currentMediaId, dedupeAnnotationObjects, deletedFrameObjects, deletedObjectIds, deletedTrackingIds, deletingMediaId, duplicateImport, lastPausedContext, mediaAssets, mediaImportBusy, messageOf, objectDeletionBusy, objectNameInput, pausedAnomalies, pendingDeletion, pendingFeedback, pendingRestart, runtime, saveError, saveQueues, saveState, saveTickets, selectedMedia, selectedMediaId, selectedObjectId, storageWarning, trackingFeedbackBusy, trackingFramesByMedia, trackingRestartBusy, trackingRestartError, videoDeletionHistory, workspaceGenerations, workspaceReadError, workspaceRestoring, workspaceViews, workspaceWrites, zoom } from './state'
+import { activeTool, bodiesByMedia, annotationsByMedia, anomalyFrames, brightness, clone, collaborationErrors, contrast, currentFrame, currentMediaId, dedupeAnnotationObjects, deletedFrameObjects, deletedObjectIds, deletedTrackingIds, deletingMediaId, duplicateImport, lastPausedContext, mediaAssets, mediaImportBusy, messageOf, objectDeletionBusy, objectNameInput, pausedAnomalies, pendingDeletion, pendingFeedback, pendingRestart, runtime, saveError, saveQueues, saveState, saveTickets, selectedMedia, selectedMediaId, selectedObjectId, storageWarning, trackingFeedbackBusy, trackingFramesByMedia, trackingRestartBusy, trackingRestartError, videoDeletionHistory, workspaceGenerations, workspaceReadError, workspaceRestoring, workspaceViews, workspaceWrites, zoom } from './state'
 import { applySharedWorkspace, savePersonalView } from './collaboration'
 import { rememberRestart, retryObjectDeletion, retryTrackingAnomalyFeedback } from './trackingActions'
 import { resetAnnotationViewForMedia } from './restore'
@@ -70,6 +70,7 @@ export const buildWorkspaceState = (mediaId: string, useCurrentUiState = false):
     frontendMediaId: media.id,
     updatedAt: new Date().toISOString(),
     currentFrame: includeUiState ? currentFrame.value : 0,
+    bodyAnnotations: clone(bodiesByMedia.value[mediaId] ?? []),
     manualAnnotations: JSON.parse(JSON.stringify(manualAnnotations)),
     manualBaselines: latestManualBaselines(media, manualAnnotations),
     deletedTrackingIds: [...(deletedTrackingIds.value[mediaId] ?? new Set<string>())],
@@ -86,11 +87,11 @@ export const buildWorkspaceState = (mediaId: string, useCurrentUiState = false):
       zoom: includeUiState ? zoom.value : 1,
     },
     editor: {
-      activeTool: includeUiState ? (activeTool.value === 'head' || activeTool.value === 'smart' ? 'bbox' : activeTool.value) : 'select',
+      activeTool: includeUiState ? (activeTool.value === 'point' || activeTool.value === 'select' ? activeTool.value : 'bbox') : 'select',
       objectNameInput: includeUiState ? objectNameInput.value : 'rare sperm',
       selectedObjectId: includeUiState ? selectedObjectId.value : null,
     },
-  }
+  } satisfies WorkspaceDraft
   if (!includeUiState) Object.assign(state, workspaceViews.get(mediaId) || {})
   else workspaceViews.set(mediaId, { currentFrame: state.currentFrame, display: state.display, editor: state.editor, anomalyFrames: state.anomalyFrames, pausedAnomalies: state.pausedAnomalies, lastPausedContext: state.lastPausedContext })
   return state
@@ -207,8 +208,10 @@ export const markVersionConflict = (error: unknown) => {
 }
 
 export const setupSaveWatchers = () => {
-  watch(annotationsByMedia, (value,previous) => {
-    for(const id of Object.keys(value))if(value[id]!==previous?.[id])localDirtyMedia.add(id)
+  watch([annotationsByMedia, bodiesByMedia], ([heads, bodies], [oldHeads, oldBodies]) => {
+    for (const id of new Set([...Object.keys(heads), ...Object.keys(bodies)])) {
+      if (heads[id] !== oldHeads[id] || bodies[id] !== oldBodies[id]) localDirtyMedia.add(id)
+    }
     if (saveTimer) clearTimeout(saveTimer)
     saveTimer = setTimeout(async () => {
       const actor=useAuth().user.value?.id,dirty=new Set(localDirtyMedia)

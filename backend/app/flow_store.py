@@ -53,6 +53,11 @@ def migrate(c):
       actor_id INTEGER NOT NULL, ms INTEGER NOT NULL, revision INTEGER NOT NULL, updated_at TEXT NOT NULL,
       PRIMARY KEY(media_id, run_id, target_key)
     );
+    CREATE TABLE IF NOT EXISTS flow_body_boxes (
+      media_id TEXT NOT NULL, run_id TEXT NOT NULL, target_key TEXT NOT NULL,
+      frame_index INTEGER NOT NULL, bbox_json TEXT NOT NULL, actor_id INTEGER NOT NULL, updated_at TEXT NOT NULL,
+      PRIMARY KEY(media_id, run_id, target_key, frame_index)
+    );
     CREATE TABLE IF NOT EXISTS flow_scans (
       media_id TEXT NOT NULL, run_id TEXT NOT NULL, points_json TEXT NOT NULL, blind INTEGER NOT NULL,
       actor_id INTEGER NOT NULL, ms INTEGER NOT NULL, updated_at TEXT NOT NULL,
@@ -179,6 +184,9 @@ def restore_run(media_id: str, record: dict, judged: dict) -> None:
                 c.execute('INSERT INTO flow_pages VALUES (?,?,?,?,?,?,?,?)', (media_id, run_id, page, packed([k for k in tiles if k in picked]), 0, 0, 1, now()))
             for key, value in answers.items():
                 c.execute('INSERT INTO flow_answers VALUES (?,?,?,?,?,?,?,?,?)', (media_id, run_id, key, value['answer'], packed(value['dropped']), 0, 0, 1, now()))
+            from .flow_bodies import put
+            for item in judged.get('bodyBoxes', []):
+                put(c, media_id, run_id, item['targetId'], item['frameIndex'], item['bbox'], 0)
             if judged['scanned']:
                 c.execute('INSERT INTO flow_scans VALUES (?,?,?,?,?,?,?)', (media_id, run_id, '[]', 0, 0, 0, now()))
         c.execute('UPDATE flow_media SET run_id=? WHERE media_id=?', (run_id, media_id))

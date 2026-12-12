@@ -9,7 +9,7 @@ type RecordValue = Record<string, any>
 /** deleted: the other side deleted it; localDeleted: this page deleted it. */
 export type MergeEntry = { key: string; field: string; label: string; base: unknown; local: unknown; remote: unknown; deleted?: boolean; localDeleted?: boolean; frameIndex?: number; objectId?: number }
 export type MergeChoice = { value: 'local' | 'remote'; remote: unknown }
-const fields = ['manualAnnotations','manualBaselines','deletedTrackingIds','deletedObjectIds','deletedFrameObjects'] as const
+const fields = ['manualAnnotations','bodyAnnotations','manualBaselines','deletedTrackingIds','deletedObjectIds','deletedFrameObjects'] as const
 const stable = (value:any):any => value===undefined?null:Array.isArray(value)?value.map(stable):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(k=>[k,stable(value[k])])):value
 const canonical = (value:unknown):string => JSON.stringify(stable(value))
 export const workspaceEqual = (a: unknown,b: unknown) => canonical(a)===canonical(b)
@@ -20,7 +20,7 @@ export const sharedWorkspace = (state: WorkspaceDraft): WorkspaceDraft => Object
 ].filter(([,v])=>v!==undefined)) as WorkspaceDraft
 function remapIdentity(state:WorkspaceDraft,aliases:Map<number,number>,mark=false):WorkspaceDraft{
   const output=clone(state) as RecordValue
-  for(const field of ['manualAnnotations','manualBaselines','deletedFrameObjects'])output[field]=(output[field]??[]).map((o:any)=>{
+  for(const field of ['manualAnnotations','bodyAnnotations','manualBaselines','deletedFrameObjects'])output[field]=(output[field]??[]).map((o:any)=>{
     const id=aliases.get(o.objectId)
     return id===undefined?o:{...o,objectId:id,...(mark&&field==='manualAnnotations'?{collaborationOriginalObjectId:o.objectId}:{}),...(typeof o.name==='string'?{name:o.name.replace(new RegExp(` ${o.objectId}$`),` ${id}`)}:{})}
   })
@@ -51,7 +51,7 @@ export function mergeWorkspace(base: WorkspaceDraft, local: WorkspaceDraft, remo
   base=alignWorkspaceIds(base,remote);local=alignWorkspaceIds(local,remote)
   const reserved=new Set<number>()
   for(const state of [base,local,remote]){
-    for(const obj of [...(state.manualAnnotations??[]),...(state.manualBaselines??[]),...(state.deletedFrameObjects??[])])reserved.add((obj as RecordValue).objectId)
+    for(const obj of [...(state.manualAnnotations??[]),...(state.manualBaselines??[]),...(state.bodyAnnotations??[]),...(state.deletedFrameObjects??[])])reserved.add((obj as RecordValue).objectId)
     for(const id of state.deletedObjectIds??[])reserved.add(id)
   }
   let nextId=1
@@ -79,6 +79,7 @@ export function mergeWorkspace(base: WorkspaceDraft, local: WorkspaceDraft, remo
     for(const d of state.deletedFrameObjects??[])scopes.set(`frame-delete:${d.frameIndex}:${d.objectId}`,{oid:d.objectId,fi:d.frameIndex})
   }
   const snapshot=(state:WorkspaceDraft,oid:number,fi?:number)=>({
+    bodyAnnotations:(state.bodyAnnotations??[]).filter(o=>o.objectId===oid&&(fi===undefined||o.frameIndex===fi)),
     manualAnnotations:(state.manualAnnotations??[]).filter((o:any)=>o.objectId===oid&&(fi===undefined||o.frameIndex===fi)),
     manualBaselines:(state.manualBaselines??[]).filter(o=>o.objectId===oid&&(fi===undefined||o.frameIndex===fi)),
     deletedObjectIds:(state.deletedObjectIds??[]).filter(id=>id===oid),
@@ -94,7 +95,7 @@ export function mergeWorkspace(base: WorkspaceDraft, local: WorkspaceDraft, remo
       deletionConflicts.push({key,field:'deletion',label:fi===undefined?`对象 ${oid} · 全部帧`:`第 ${fi+1} 帧 · 对象 ${oid}`,base:snapshots[0],local:snapshots[1],remote:snapshots[2],deleted:deleted[2],localDeleted:deleted[1],objectId:oid,frameIndex:fi??(snapshots.flatMap(state=>state.manualAnnotations)[0] as RecordValue|undefined)?.frameIndex});continue
     }
     const target=choice.value==='local'?remote:local
-    for(const field of ['manualAnnotations','manualBaselines','deletedFrameObjects'] as const){
+    for(const field of ['manualAnnotations','bodyAnnotations','manualBaselines','deletedFrameObjects'] as const){
       (target as RecordValue)[field]=[...(target[field]??[]).filter((o:any)=>!(o.objectId===oid&&(fi===undefined||o.frameIndex===fi))),...snapshots[0][field]]
     }
     if(fi===undefined)target.deletedObjectIds=[...(target.deletedObjectIds??[]).filter(id=>id!==oid),...snapshots[0].deletedObjectIds]
@@ -103,7 +104,7 @@ export function mergeWorkspace(base: WorkspaceDraft, local: WorkspaceDraft, remo
   const result=sharedWorkspace(remote) as RecordValue, conflicts:MergeEntry[]=[]
   for(const field of fields){
     if(field==='manualBaselines')continue // Rebuild derived references from the adopted manual geometry below.
-    const keyOf=(o:any)=>field==='manualAnnotations'||field==='deletedFrameObjects'?`${o.frameIndex??0}:${o.objectId??o.id}`:String(o)
+    const keyOf=(o:any)=>field==='manualAnnotations'||field==='bodyAnnotations'||field==='deletedFrameObjects'?`${o.frameIndex??0}:${o.objectId??o.id}`:String(o)
     const maps=[base,local,remote].map(state=>new Map(((state[field]??[]) as any[]).map(o=>[keyOf(o),o])))
     const merged=[]
     for(const id of new Set(maps.flatMap(map=>[...map.keys()]))){
@@ -113,7 +114,7 @@ export function mergeWorkspace(base: WorkspaceDraft, local: WorkspaceDraft, remo
       if(!equal(l,b)&&!equal(r,b)&&!equal(l,r)){
         const choice=choices[key]
         if(choice && equal(choice.remote,r))chosen=choice.value==='local'?l:r
-        else conflicts.push({key,field,label:typeof(l??r??b)==='object'?`第 ${fi+1} 帧 · 对象 ${oid??id}`:'删除范围',base:b,local:l,remote:r,deleted:r===undefined,localDeleted:l===undefined,...(typeof(l??r??b)==='object'?{objectId:oid,frameIndex:fi}:{})})
+        else conflicts.push({key,field,label:typeof(l??r??b)==='object'?`第 ${fi+1} 帧 · 对象 ${oid??id}${field==='bodyAnnotations'?' · 全身框':''}`:'删除范围',base:b,local:l,remote:r,deleted:r===undefined,localDeleted:l===undefined,...(typeof(l??r??b)==='object'?{objectId:oid,frameIndex:fi}:{})})
       }
       if(chosen!==undefined)merged.push(chosen)
     }

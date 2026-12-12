@@ -1,13 +1,17 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import type { AnnotationObject } from '../types/annotation'
 import type { Box } from '../annotation/geometry'
-const props = defineProps<{ objects: AnnotationObject[]; selected: string | null; width: number; height: number; draft: Box | null; labels: boolean; hidden: boolean }>()
+const props = defineProps<{ objects: AnnotationObject[]; bodies?: Map<number, Box>; selected: string | null; width: number; height: number; draft: Box | null; labels: boolean; hidden: boolean }>()
+const paired = computed(() => props.objects.map(obj => ({ obj, body: props.bodies?.get(obj.objectId!) })))
 const x = (v: number) => v * props.width / 100, y = (v: number) => v * props.height / 100
 const color = (obj: AnnotationObject) => obj.id === props.selected ? '#ffd36d' : obj.source === 'ai' ? '#5fe1b0' : '#c2a5ff'
 </script>
 <template>
   <svg v-show="!hidden" :viewBox="`0 0 ${width} ${height}`" class="annotation-overlay" aria-hidden="true">
-    <g v-for="obj in objects" :key="obj.id" :data-object-id="obj.id" :class="{selected:obj.id===selected}">
+    <g v-for="{obj, body} in paired" :key="obj.id" :data-object-id="obj.id" :class="{selected:obj.id===selected}">
+      <rect v-if="body" class="annotation-box" :x="x(body.x)" :y="y(body.y)" :width="x(body.width)" :height="y(body.height)"
+          :stroke="obj.id===selected ? '#ffd36d' : '#62cfff'" stroke-dasharray="9 3 2 3" />
       <template v-if="obj.bbox">
         <rect class="box-halo" :x="x(obj.bbox.x)" :y="y(obj.bbox.y)" :width="x(obj.bbox.width)" :height="y(obj.bbox.height)" />
         <rect class="annotation-box" :x="x(obj.bbox.x)" :y="y(obj.bbox.y)" :width="x(obj.bbox.width)" :height="y(obj.bbox.height)" :stroke="color(obj)" :stroke-dasharray="obj.source==='manual' && obj.id!==selected ? '6 3' : undefined" />

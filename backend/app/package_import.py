@@ -66,12 +66,21 @@ def _extract_video(archive: zipfile.ZipFile, name: str, target: Path) -> str:
     return digest.hexdigest()
 
 
-def manual_objects(frames: Any, info: dict[str, Any], class_name: str | None = None) -> tuple[list[dict], list[dict], int]:
+def percent_box(box, width, height, frame, oid, label):
+    if (not isinstance(box, list) or len(box) != 4
+            or not all(type(v) in (int, float) and math.isfinite(v) for v in box)
+            or not (0 <= box[0] < box[2] <= width and 0 <= box[1] < box[3] <= height)):
+        raise Skip(f'第 {frame + 1} 帧对象 {oid} 的{label}无效或越界')
+    x1, y1, x2, y2 = box
+    return dict(x=x1*100/width, y=y1*100/height, width=(x2-x1)*100/width, height=(y2-y1)*100/height)
+
+
+def manual_objects(frames: Any, info: dict[str, Any], class_name: str | None = None) -> tuple[list[dict], list[dict], list[dict], int]:
     """Provenance frames -> workspace manualAnnotations/manualBaselines (0-100 percent)."""
     width, height, count = info['width'], info['height'], info['frameCount']
     if not isinstance(frames, list):
         raise Skip('标注帧格式无效')
-    annotations, latest, seen_frames = [], {}, set()
+    annotations, bodies, latest, seen_frames = [], [], {}, set()
     for frame in frames:
         fi = frame.get('frameIndex') if isinstance(frame, dict) else None
         if type(fi) is not int or not 0 <= fi < count or fi in seen_frames:
@@ -87,28 +96,26 @@ def manual_objects(frames: Any, info: dict[str, Any], class_name: str | None = N
             if type(oid) is not int or oid <= 0 or oid in ids:
                 raise Skip(f'第 {fi + 1} 帧对象编号无效或重复')
             ids.add(oid)
-            if (not isinstance(box, list) or len(box) != 4
-                    or not all(type(v) in (int, float) and math.isfinite(v) for v in box)
-                    or not (0 <= box[0] < box[2] <= width and 0 <= box[1] < box[3] <= height)):
-                raise Skip(f'第 {fi + 1} 帧对象 {oid} 的框无效或越界')
+            head = percent_box(box, width, height, fi, oid, '框')
             name = str(obj.get('classKey') or class_name or 'rare sperm').strip() or 'rare sperm'
-            x1, y1, x2, y2 = (float(v) for v in box)
             annotations.append({
                 'id': f'manual-import-{fi}-{oid}', 'objectId': oid, 'name': f'{name} {oid}',
                 'source': 'manual', 'frameIndex': fi,
-                'bbox': {'x': x1 / width * 100, 'y': y1 / height * 100,
-                         'width': (x2 - x1) / width * 100, 'height': (y2 - y1) / height * 100},
+                'bbox': head,
             })
+            if "bodyBbox" in obj:
+                full = percent_box(obj["bodyBbox"], width, height, fi, oid, '全身框')
+                bodies.append(dict(source='manual', frameIndex=fi, objectId=oid, bbox=full))
             if oid not in latest or fi >= latest[oid]['frameIndex']:
                 latest[oid] = {'objectId': oid, 'name': f'{name} {oid}', 'source': 'manual',
-                               'frameIndex': fi, 'bbox': [x1, y1, x2, y2]}
+                               'frameIndex': fi, 'bbox': box}
     if len(seen_frames) != count:
         raise Skip('标注帧数与视频帧数不一致')
-    return annotations, list(latest.values()), sum(1 for f in frames if not f['objects'])
+    return annotations, list(latest.values()), bodies, sum(1 for f in frames if not f['objects'])
 
 
 @source_write
-def _write_imported_workspace(media_id: str, directory: Path, uid: int, annotations: list, baselines: list,
+def _write_imported_workspace(media_id: str, directory: Path, uid: int, annotations: list, baselines: list, bodies: list,
                               provenance: dict[str, Any]) -> None:
     meta_path = directory / 'media.json'
     meta = json.loads(meta_path.read_text(encoding='utf-8'))
@@ -116,7 +123,7 @@ def _write_imported_workspace(media_id: str, directory: Path, uid: int, annotati
     temporary = meta_path.with_name(f'.media.json.{uuid.uuid4().hex}.tmp')
     temporary.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding='utf-8')
     temporary.replace(meta_path)
-    body = {'expectedRevision': 0, 'manualAnnotations': annotations, 'manualBaselines': baselines,
+    body = {'expectedRevision': 0, 'bodyAnnotations': bodies, 'manualAnnotations': annotations, 'manualBaselines': baselines,
             'deletedTrackingIds': [], 'deletedObjectIds': [], 'deletedFrameObjects': []}
 
     def build(previous: dict[str, Any]) -> dict[str, Any]:
@@ -174,7 +181,7 @@ def import_package(package: Path, uid: int, work: Path) -> dict[str, Any]:
                     raise Skip(f'无法解码原视频：{exc}') from exc
                 if (info.get('width'), info.get('height'), info.get('frameCount')) != (source.get('width'), source.get('height'), source.get('frameCount')):
                     raise Skip('原视频尺寸或帧数与标注记录不一致')
-                annotations, baselines, empty = manual_objects(frames, info, class_names[0] if len(class_names) == 1 else None)
+                annotations, baselines, bodies, empty = manual_objects(frames, info, class_names[0] if len(class_names) == 1 else None)
                 if any(float(info.get(k) or 0) <= 0 for k in ('frameCount', 'width', 'height', 'fps')):
                     raise Skip('原视频无法获得有效的帧数、尺寸或 FPS')
                 try:
@@ -188,7 +195,7 @@ def import_package(package: Path, uid: int, work: Path) -> dict[str, Any]:
                     continue
                 media_id = result['mediaId']
                 try:
-                    _write_imported_workspace(media_id, main.media_dir(media_id), uid, annotations, baselines, {
+                    _write_imported_workspace(media_id, main.media_dir(media_id), uid, annotations, baselines, bodies, {
                         'exportId': manifest.get('exportId'), 'sourceSystemId': manifest.get('sourceSystemId'),
                         'finalVersionId': final_id, 'snapshotHash': source.get('snapshotHash'),
                         'importedBy': uid, 'importedAt': datetime.now(timezone.utc).isoformat()})

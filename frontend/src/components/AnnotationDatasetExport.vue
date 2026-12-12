@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { askConfirm } from '../utils/confirmDialog'
+import { folderExportIds, inExportFolders } from '../annotation/exportFolders'
+import ExportFolderPicker from './ExportFolderPicker.vue'
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { addLeaveGuard } from '../router'
 import { useWorkspace } from '../stores/workspace'
@@ -12,7 +14,7 @@ import TrainingDatasetExport from './TrainingDatasetExport.vue'
 
 // Step 1 picks reviewed videos, step 2 (TrainingDatasetExport) sets the package options.
 // Every video still has to pass the server's review gate when its snapshot is fixed.
-const MAX_VIDEOS = 100
+const MAX_VIDEOS = 500
 const { selectedMedia, currentMediaId, persistWorkspaceState, mediaAssets, submissionLocks, refreshLibrary } = useWorkspace()
 const review = useAnnotationReview()
 const auth = useAuth()
@@ -44,9 +46,15 @@ const folders = computed(() => {
   for (const media of passedVideos.value) { const parts = (media.folderPath ?? '').split('/').filter(Boolean); parts.forEach((_, i) => out.add(parts.slice(0, i + 1).join('/'))) }
   return [...out].sort((a, b) => a.localeCompare(b, 'zh-CN', { numeric: true }))
 })
+const byFolder = ref(false), selectedFolders = ref<string[]>([])
+const folderVideos = computed(() => mediaAssets.value.flatMap(media => media.serverMediaId ? [{
+  id: media.serverMediaId, folderPath: media.folderPath, eligible: statusOf(media.serverMediaId) === 'passed',
+}] : []))
+const selection = computed(() => byFolder.value ? folderExportIds(folderVideos.value, selectedFolders.value) : chosen.value)
+const excluded = computed(() => byFolder.value ? folderVideos.value.filter(video => !video.eligible && inExportFolders(video.folderPath, selectedFolders.value)).length : 0)
 const allChosen = computed(() => candidates.value.length > 0 && candidates.value.every(media => chosen.value.includes(media.serverMediaId!)))
 const toggleAll = () => { chosen.value = allChosen.value ? [] : candidates.value.map(media => media.serverMediaId!) }
-const chosenFrames = computed(() => mediaAssets.value.filter(media => media.serverMediaId && chosen.value.includes(media.serverMediaId)).reduce((total, media) => total + (media.frameCount || 0), 0))
+const chosenFrames = computed(() => mediaAssets.value.filter(media => media.serverMediaId && selection.value.includes(media.serverMediaId)).reduce((total, media) => total + (media.frameCount || 0), 0))
 const nameOf = (id: string) => mediaAssets.value.find(media => media.serverMediaId === id)?.name || id
 const passedDate = (id: string) => { const at = passedAt(id); return at ? new Date(at).toLocaleDateString() : '' }
 const working = computed(() => jobs.value.some(job => job.state === 'queued' || job.state === 'running'))
@@ -67,7 +75,7 @@ async function loadJobs() {
   if (visible.value && working.value) poll = setTimeout(() => { void loadJobs() }, 3000)
 }
 async function open() {
-  error.value = ''; failures.value = []; visible.value = true
+  error.value = ''; failures.value = []; snapshots.value = []; selectedFolders.value = []; visible.value = true
   try { await persistWorkspaceState(currentMediaId.value, true) }
   catch (e: any) { error.value = e?.message || '当前视频保存失败，请先处理保存问题'; console.error('[dataset.flush_failed]', e) }
   await Promise.all([refreshLibrary(), loadJobs()])
@@ -81,10 +89,12 @@ async function fixSnapshot(mediaId: string, body: unknown) {
   catch (e: any) { if (e?.status) throw e; console.warn('[dataset.snapshot_retry]', { mediaId }); return await trainingExportApi.annotationSnapshot(mediaId, body, key) }
 }
 async function next() {
-  if (chosen.value.length > MAX_VIDEOS) { error.value = `一次最多导出 ${MAX_VIDEOS} 段，请分批导出`; return }
+  const selectedIds = [...selection.value]
+  if (selectedIds.length > MAX_VIDEOS) { error.value = `一次最多导出 ${MAX_VIDEOS} 段，请分批导出`; return }
   preparing.value = true; progress.value = 0; error.value = ''; failures.value = []
+  snapshots.value = []
   const ids: string[] = [], labels: Record<string, string> = {}
-  for (const mediaId of chosen.value) {
+  for (const mediaId of selectedIds) {
     try {
       const preview = await annotationReviewApi.exportPreview(mediaId)
       if (preview.unknownFrames) throw new Error(`还有 ${preview.unknownFrames} 帧未确认，请回到审查处理`)
@@ -100,13 +110,11 @@ async function next() {
   chosen.value = chosen.value.filter(id => failures.value.some(item => item.name === nameOf(id)))
   if (failures.value.length && ids.length) error.value = `${ids.length} 段已准备好，下面 ${failures.value.length} 段没有通过，继续导出时不包含它们`
   if (!ids.length) return
-  names.value = labels; snapshots.value = ids; pendingFailures = failures.value.length > 0
-  if (pendingFailures) return
-  await goToSettings()
+  names.value = labels; snapshots.value = ids
+  if (!failures.value.length) await goToSettings()
 }
-let pendingFailures = false
 async function goToSettings() {
-  pendingFailures = false; visible.value = false
+  visible.value = false
   await nextTick(); await exporter.value?.open()
 }
 const canContinue = computed(() => snapshots.value.length > 0 && failures.value.length > 0 && !preparing.value)
@@ -136,24 +144,30 @@ function keys(e: KeyboardEvent) { if (e.key === 'Escape' && !preparing.value) vi
     <div v-if="visible" class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6" @keydown="keys">
       <section ref="dialog" role="dialog" aria-modal="true" aria-label="选择要导出的视频" class="app-dialog batch-export" data-testid="batch-export">
         <h2>选择要导出的视频</h2>
-        <div class="batch-export-filters">
+        <div class="export-choice" role="group" aria-label="选择方式">
+          <button class="btn-secondary" :disabled="preparing" :aria-pressed="!byFolder" @click="byFolder = false">按视频</button>
+          <button class="btn-secondary" :disabled="preparing" :aria-pressed="byFolder" @click="byFolder = true">按文件夹</button>
+        </div>
+        <ExportFolderPicker v-if="byFolder" v-model="selectedFolders" :videos="folderVideos" :disabled="preparing" />
+        <p v-if="byFolder" class="review-note" data-testid="batch-folder-total">已选 {{ selection.length }} 段 · {{ chosenFrames }} 帧<template v-if="excluded"> · {{ excluded }} 段尚未通过审查</template></p>
+        <div v-if="!byFolder" class="batch-export-filters">
           <select v-model="folder" aria-label="按文件夹筛选" data-testid="batch-export-folder"><option value="">全部文件夹</option><option value="&#0;">未分类</option><option v-for="item in folders" :key="item" :value="item">{{ item }}</option></select>
           <label><input v-model="onlyMine" type="checkbox" data-testid="batch-export-mine" />我审查通过的</label>
           <label><input v-model="onlyNew" type="checkbox" data-testid="batch-export-new" />只看未导出</label>
         </div>
         <p v-if="error" role="alert" class="text-[var(--danger)]">{{ error }}</p>
-        <label class="batch-export-row batch-export-all"><input type="checkbox" data-testid="batch-export-all" :checked="allChosen" :disabled="!candidates.length" @change="toggleAll" /><span>全选 {{ candidates.length }} 段</span><em>已选 {{ chosen.length }} 段 · {{ chosenFrames }} 帧</em></label>
-        <div class="batch-export-list" data-testid="batch-export-list">
+        <label v-if="!byFolder" class="batch-export-row batch-export-all"><input type="checkbox" data-testid="batch-export-all" :checked="allChosen" :disabled="!candidates.length" @change="toggleAll" /><span>全选 {{ candidates.length }} 段</span><em>已选 {{ chosen.length }} 段 · {{ chosenFrames }} 帧</em></label>
+        <div v-if="!byFolder" class="batch-export-list" data-testid="batch-export-list">
           <label v-for="media in candidates" :key="media.id" class="batch-export-row"><input v-model="chosen" type="checkbox" :value="media.serverMediaId" /><span>{{ media.name }}</span><em>审查:{{ review.people.value[media.serverMediaId!]?.actorName || '—' }} {{ passedDate(media.serverMediaId!) }}<template v-if="isExported(media.serverMediaId!)"> · 已导出</template></em></label>
           <p v-if="!candidates.length" class="review-note">没有符合条件的视频，可以取消上面的勾选。</p>
         </div>
-        <p v-if="staleCount" class="review-note" data-testid="batch-export-stale">另有 {{ staleCount }} 段需重新审查，不能导出</p>
+        <p v-if="!byFolder && staleCount" class="review-note" data-testid="batch-export-stale">另有 {{ staleCount }} 段需重新审查，不能导出</p>
         <ul v-if="failures.length" class="batch-export-failures" data-testid="batch-export-failures"><li v-for="item in failures" :key="item.name">{{ item.name }}：{{ item.reason }}</li></ul>
         <div class="batch-export-actions">
-          <span v-if="preparing" aria-live="polite">正在准备 {{ progress }} / {{ chosen.length }} 段，请不要关闭页面</span>
+          <span v-if="preparing" aria-live="polite">正在准备 {{ progress }} / {{ selection.length }} 段，请不要关闭页面</span>
           <button class="btn-secondary" data-testid="batch-export-close" :disabled="preparing" @click="visible = false">关闭</button>
           <button v-if="canContinue" class="btn-secondary" data-testid="batch-export-continue" @click="goToSettings">继续导出其余 {{ snapshots.length }} 段</button>
-          <button class="btn-primary" data-testid="batch-export-next" :disabled="preparing || !chosen.length" @click="next">下一步：导出设置</button>
+          <button class="btn-primary" data-testid="batch-export-next" :disabled="preparing || !selection.length" @click="next">下一步：导出设置</button>
         </div>
         <h3>我的导出任务</h3>
         <p v-if="jobError" role="alert" class="text-[var(--danger)]" data-testid="batch-job-error">{{ jobError }}</p>
@@ -168,6 +182,8 @@ function keys(e: KeyboardEvent) { if (e.key === 'Escape' && !preparing.value) vi
   </Teleport>
 </template>
 <style scoped>
+.export-choice { display: flex; align-items: center; gap: 8px; }
+.export-choice [aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
 .batch-export { width: 640px; max-width: 100%; max-height: 90vh; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
 .batch-export h2 { margin-bottom: 4px; }
 .batch-export h3 { margin-top: 8px; font-size: 14px; font-weight: 650; }

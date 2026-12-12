@@ -3,6 +3,7 @@ import { tokenStore } from './http'
 
 export type DatasetSplit = 'train' | 'val' | 'test'
 export interface SplitOptions {
+  boxTarget?: 'head' | 'body'
   splitRatio: number
   splitMode?: 'frame' | 'video'
   testRatio?: number

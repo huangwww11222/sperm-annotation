@@ -190,7 +190,10 @@ def target_tracks(frames_list):
     out = {}
     for i, frame in enumerate(frames_list):
         for obj in frame or []:
-            out.setdefault(obj["objectId"], []).append([i, obj["bbox"], obj.get("classKey")])
+            entry = [i, obj["bbox"], obj.get("classKey")]
+            if "bodyBbox" in obj:
+                entry.append(obj["bodyBbox"])
+            out.setdefault(obj["objectId"], []).append(entry)
     return out
 
 

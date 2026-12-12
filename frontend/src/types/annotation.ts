@@ -1,6 +1,6 @@
 export type MediaType = 'image' | 'video'
 // 'smart': click asks the detector for the head (and the same head on other frames), drag draws a box.
-export type AnnotationTool = 'select' | 'point' | 'bbox' | 'head' | 'smart'
+export type AnnotationTool = 'select' | 'point' | 'bbox' | 'head' | 'smart' | 'body'
 export type ObjectSource = 'manual' | 'ai'
 export type TaskStatus = 'queued' | 'running' | 'success' | 'failed'
 
@@ -64,6 +64,13 @@ export interface AnnotationObject {
   anomaly_level?: 'normal' | 'warning' | 'anomaly' | 'disappeared'
   anomaly_reasons?: string[]
   anomaly_details?: Record<string, unknown>
+}
+
+export interface BodyAnnotation {
+  frameIndex: number
+  objectId: number
+  source: 'manual'
+  bbox: NonNullable<AnnotationObject['bbox']>
 }
 
 export interface FrameAnnotations {
