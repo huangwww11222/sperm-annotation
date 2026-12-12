@@ -39,6 +39,7 @@ ENERGY_MIN = 5.0             # Candidate threshold, in units of background noise
 SIZE_MIN = 40                # Working pixels that differ clearly; all blind-marked sperm were >= 42.
 SIZE_FAINT = 30              # Between these two a target is not shown and becomes "ignore" on export.
 SHORT_ENERGY = 8.0           # A one- or two-frame piece must stand out this much to be shown.
+CANDIDATE_MIN_SCORE = 0.5    # Detector-only promotion into the short list or the second pass.
 PALE_ENERGY = 8.0
 MIN_LENGTH = 3
 MAX_LOST = 4                 # Largest interval considered, in normal frame times.
@@ -438,7 +439,9 @@ def targets_of(frames: list[list[dict[str, float]]]) -> dict[str, Any]:
     short: list[dict[int, int]] = []
     for f in range(len(frames)):
         for i, c in enumerate(frames[f]):
-            if (f, i) in used or not ((c['e'] >= SHORT_ENERGY and c['size'] >= SIZE_MIN) or c['score'] >= .3) or on_track(f, i):
+            strong_motion = c['e'] >= SHORT_ENERGY and c['size'] >= SIZE_MIN
+            detector_hit = c['score'] >= CANDIDATE_MIN_SCORE
+            if (f, i) in used or not (strong_motion or detector_hit) or on_track(f, i):
                 continue
             best = None
             for piece in short:

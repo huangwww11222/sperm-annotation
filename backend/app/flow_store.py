@@ -23,7 +23,6 @@ from .review_workflow import ReviewError, now, packed
 
 log = logging.getLogger('review.flow')
 PAGE = 24
-SECOND_SCORE = .3
 ANSWERS = ('yes', 'no', 'unsure')
 PLANTS, PLANT_POOL = 4, 8     # Known sperm mixed into a wall; none until enough are confirmed elsewhere.
 SCAN_EVERY = 4                # One video in four starts with a whole-frame check without candidates.
@@ -253,7 +252,7 @@ def _picked(c, media_id: str, run_id: str) -> set[str]:
 def second_list(record: dict, picked: set[str], plants: dict) -> list[str]:
     """Second look: what a person picked, what the detector rates, and every pale head. Planted ones have done their duty."""
     keys = [item['id'] for item in record['targets']
-            if item['id'] in picked or item['score'] >= SECOND_SCORE or item['head'] == 'pale']
+            if item['id'] in picked or item['score'] >= flow_targets.CANDIDATE_MIN_SCORE or item['head'] == 'pale']
     keys = [key for key in keys if key not in plants]
     return sorted(keys, key=lambda key: hashlib.sha256((record['runId'] + key).encode()).hexdigest())
 
