@@ -8,8 +8,8 @@ services:
     environment:
       SAM3_ENABLED: "true"
       SAM3_DEVICE: cuda
-      HEAD_DETECTOR_DEVICE: cuda:0
       SAM3_DTYPE: ${SAM3_DTYPE:-bfloat16}
+      HEAD_DETECTOR_DEVICE: ${HEAD_DETECTOR_DEVICE:-cuda:0}
     volumes:
       - type: bind
         source: ${SAM3_MODEL_HOST_PATH:-./models/sam3}

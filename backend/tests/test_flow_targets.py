@@ -146,6 +146,16 @@ def test_detector_boxes_over_empty_background_are_not_targets():
     assert found[0]['score'] == .9 and found[0]['w'] == pytest.approx(44)
 
 
+def test_weak_short_candidates_need_a_detector_score_of_at_least_half():
+    frames = points([(500, 500, 6), (700, 500, 6), (900, 500, 12)], [], [])
+    frames[0][0]['score'] = .49
+    frames[0][1]['score'] = .5
+
+    result = ft.targets_of(frames)
+
+    assert result['short'] == [{0: 1}, {0: 2}]
+
+
 def write_video(path, frames):
     writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*'MJPG'), 20, (W, H))
     for frame in frames:

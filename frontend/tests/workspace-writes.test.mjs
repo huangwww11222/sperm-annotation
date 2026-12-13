@@ -498,3 +498,18 @@ test('conflict entries say which side deleted the object and where it is',()=>{
   try{api.mergeWorkspace({manualAnnotations:[box(2)]},{manualAnnotations:[box(2,20)]},{manualAnnotations:[box(2,30)]})}catch(e){conflict=e}
   assert.equal(conflict.entries[0].deleted,false);assert.equal(conflict.entries[0].frameIndex,2)
 })
+
+
+test('paired geometry merges head and body independently and detects competing body edits or deletion', () => {
+  const api = {}
+  runInNewContext(compiled, { exports: api, Error, require: () => ({}) })
+  const base = { manualAnnotations: [box(0)], bodyAnnotations: [] }
+  const body = { frameIndex: 0, objectId: 1, source: 'manual', bbox: { x: 0, y: 0, width: 60, height: 45 } }
+  const local = { ...base, bodyAnnotations: [body] }
+  const remote = { ...base, manualAnnotations: [box(0, 20)] }
+  const merged = api.mergeWorkspace(base, local, remote)
+  assert.deepEqual(copy(merged.bodyAnnotations), [body])
+  assert.deepEqual(copy(merged.manualAnnotations), remote.manualAnnotations)
+  assert.throws(() => api.mergeWorkspace(base, local, { ...base, deletedObjectIds: [1], manualAnnotations: [] }), /同时修改/)
+  assert.throws(() => api.mergeWorkspace(base, local, { ...base, bodyAnnotations: [{ ...body, bbox: { ...body.bbox, width: 80 } }] }), /同时修改/)
+})

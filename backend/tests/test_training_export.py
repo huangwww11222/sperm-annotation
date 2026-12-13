@@ -645,6 +645,10 @@ def test_merge_review_decisions_follow_selected_video_without_duplicates(tmp_pat
     manifest=json.loads((out/'manifest.json').read_text())
     assert manifest['reviewDecisions']==dict(file='review/decisions.jsonl',count=2)
     assert len(list((out/'images').glob('*/*.jpg')))==2
+    metadata = json.loads((latest/'manifest.json').read_text())
+    (latest/'manifest.json').write_text(json.dumps(dict(metadata, boxTarget='body')))
+    with pytest.raises(SystemExit, match='头部与全身'):
+        merge.collect([(mixed, 'heads'), (latest, 'bodies')])
     (mixed/'review/decisions.jsonl').unlink()
     with pytest.raises(SystemExit,match='判断文件缺失'):
         merge.main([str(mixed),'--output',str(tmp_path/'missing-decisions')])

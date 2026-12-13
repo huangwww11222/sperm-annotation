@@ -43,6 +43,10 @@ def test_direct_snapshot_replay_and_stale_version(source, monkeypatch):
         versions, summary = export.snapshots(c, [result['finalVersionId']])
         assert summary['frameCount'] == 3
         assert versions[0]['frames'][0]['objects'][0]['bbox'] == [64,48,128,96]
+        from app.review_workflow import ReviewError
+        with pytest.raises(ReviewError, match='第 1 帧目标 1') as exc:
+            export.snapshots(c, [result['finalVersionId']], 'body')
+        assert exc.value.code == 'INCOMPLETE_BODY_ANNOTATION'
         assert versions[0]['final']['confirmation_id'] is None
         with pytest.raises(Exception): direct.authorize(c, [result['finalVersionId']], 2)
     state = json.loads((source/'workspace_state.json').read_text())

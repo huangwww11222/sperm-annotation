@@ -117,6 +117,8 @@ def main(argv=None):
     data_dir = output / "dataset"
     with tempfile.TemporaryDirectory() as scratch:
         videos = merge.collect(list(merge.find_packages(args.inputs, scratch)))
+        if any(v.get("boxTarget") == "body" for v in videos):
+            raise SystemExit("训练头部检测器需要头部训练包，请在导出时选择精子头部")
         present = {v["sha"] for v in videos}
         missing = [sha for sha in benchmark if sha not in present]
         if len(missing) == len(benchmark):

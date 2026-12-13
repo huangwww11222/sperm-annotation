@@ -4,6 +4,10 @@
 
 ## 测试分层
 
+目录迁移专项：隔离APP路径后执行 `python -m pytest backend/tests/test_sperm_root_migration.py -q --basetemp=work/sperm-root-migration-tests/tmp`。真实临时目录/SQLite验证成功搬迁、配置或启动失败的同批数据恢复、新数据副本、半途rename失败恢复、恢复重试、防覆盖、不触碰无关项目、其他容器引用拒绝、关入口后出现新任务时不结束原后端，以及密钥不随路径替换。Docker与Linux锁为模拟；Windows对打开锁文件的重命名限制另用内存锁模拟，不代表真实Compose或GPU验收。
+
+联网更新脚本专项：隔离APP路径后运行 `python -m pytest backend/tests/test_source_update.py -q --basetemp=work/update-script-tests/tmp`。覆盖本地代码/前端包校验、网络环境继承及升级失败恢复（Docker模拟）。前端权限回归在umask077下真实解包，核对公开目录显式设755、文件644；POSIX额外检查实际mode，Windows核对chmod调用。旧行为下该用例失败，修复后29项通过；本机无Docker，未完成真实Nginx容器或服务器验收。
+
 | 时机 | 必须运行 | 不能代替 |
 | --- | --- | --- |
 | 开发中和提交前 | “按修改选择测试”表中的专项 pytest / 前端单元测试；改了前端时加 `npm run build`。不跑全量测试和浏览器回归 | 只是快速反馈；全量结果看 CI |

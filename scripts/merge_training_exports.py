@@ -68,8 +68,13 @@ def load(root):
 def collect(packages):
     """One entry per source video; a video exported several times keeps its newest package."""
     videos = {}
+    targets = set()
     for root, package in packages:
         manifest, names = load(root)
+        target = manifest.get("boxTarget", "head")
+        targets.add(target)
+        if target not in {"head", "body"} or len(targets) != 1:
+            raise SystemExit("请分别合并头部与全身训练包，每个数据集须使用同一种框")
         review = manifest.get("reviewDecisions") or {}
         decisions_by_video = {}
         if review.get("file"):
@@ -94,6 +99,7 @@ def collect(packages):
             sha = source["sourceSha256"]
             entry = {
                 "sha": sha,
+                "boxTarget": target,
                 "root": root,
                 "names": names,
                 "createdAt": manifest["createdAt"],
@@ -194,7 +200,7 @@ def merge(videos, chosen, output, with_videos):
         (output / review_meta["file"]).write_text("\n".join(review_lines) + "\n", encoding="utf-8")
     (output / "manifest.json").write_text(
         json.dumps(
-            {"splitStrategy": "video-level (merged)", "classNames": classes, "counts": counts, "sources": sources,
+            {"boxTarget": videos[0].get("boxTarget", "head"), "splitStrategy": "video-level (merged)", "classNames": classes, "counts": counts, "sources": sources,
              "reviewDecisions": review_meta},
             ensure_ascii=False,
             indent=2,

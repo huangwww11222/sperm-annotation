@@ -18,7 +18,7 @@ function runtime(){
   const effects=[],ref=value=>({value}),zoom=ref(1)
   const stage={getBoundingClientRect:()=>({left:10,top:20,width:800*zoom.value,height:450*zoom.value})}
   const scroller={getBoundingClientRect:()=>({left:0,top:0,width:600,height:300}),scrollBy:(x,y)=>effects.push(['scroll',x,y]),scrollTo:(x,y)=>effects.push(['fit-scroll',x,y])}
-  const refs={zoom,stageRef:ref(stage),scrollContainerRef:ref(scroller),pauseStageMargins:ref(null),help:ref(false),focused:ref(false),hiddenBoxes:ref(false),spaceHeld:ref(false),mediaBusy:ref(false),workspaceRestoring:ref(false),jumpFrameInput:ref(null),reviewing:ref(false)}
+  const refs={zoom,stageRef:ref(stage),scrollContainerRef:ref(scroller),pauseStageMargins:ref(null),help:ref(false),focused:ref(false),hiddenBoxes:ref(false),spaceHeld:ref(false),mediaBusy:ref(false),workspaceRestoring:ref(false),jumpFrameInput:ref(null),reviewing:ref(false),labelCanvasOpen:ref(false)}
   const code=`const {${Object.keys(refs).join(',')}}=refs;let pointerActive=false,pan=null;
     const cancelPendingPauseView=()=>effects.push('cancel-view'),cancelAnnotationGesture=()=>effects.push('cancel-edit'),zoomReset=()=>{zoom.value=1;effects.push('reset')},fit=()=>effects.push('fit'),zoomIn=n=>{zoom.value+=n;effects.push('zoom-in')},zoomOut=n=>{zoom.value-=n;effects.push('zoom-out')},nextTick=async()=>{},toggleFocus=()=>effects.push('focus'),canvasZoomKey=()=>null,keepManualScanZoom=()=>effects.push('keep-scan-zoom');
     ${functions}\n({zoomAt,fitView,keys,setPointer:x=>pointerActive=x,setPan:x=>pan=x})`
@@ -58,6 +58,14 @@ test('legacy IME key code 229 cannot enter focus or invoke canvas actions',()=>{
   f.keys(f.event('f',{keyCode:229}));f.keys(f.event('h',{keyCode:229}));f.keys(f.event(' ',{keyCode:229}))
   assert.deepEqual(f.effects,[])
   assert.equal(f.refs.hiddenBoxes.value,false)
+  assert.equal(f.refs.spaceHeld.value,false)
+})
+
+test('specialised inline canvas leaves hidden editing and review shortcuts inactive',()=>{
+  const f=runtime()
+  f.refs.labelCanvasOpen.value=true
+  for(const key of ['Delete','k','Tab','Escape','ArrowRight','f',' ']) f.keys(f.event(key))
+  assert.deepEqual(f.effects,[])
   assert.equal(f.refs.spaceHeld.value,false)
 })
 

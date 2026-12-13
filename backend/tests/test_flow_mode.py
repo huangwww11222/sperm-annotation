@@ -187,7 +187,8 @@ def test_wall_pages_survive_retries_and_refuse_stale_edits(client, tmp_path, mon
 def test_the_second_pass_holds_picks_detector_hits_and_pale_heads(client, tmp_path, monkeypatch):
     no_scan(monkeypatch)
     media_id = upload(client, tmp_path, 10)
-    add(client, monkeypatch, media_id, [target(1), target(2, score=.3), target(3, head='pale'), target(4, score=.29), target(5, head='clear'), target(6)])
+    add(client, monkeypatch, media_id, [target(1), target(2, score=.5), target(3, head='pale'),
+                                      target(4, score=.49), target(5, head='clear'), target(6)])
     assert get(client, media_id)['second'] is None
     page(client, media_id, 0, ['T0001'])
     assert {t['key'] for t in get(client, media_id)['second']} == {'T0001', 'T0002', 'T0003'}
@@ -403,7 +404,10 @@ def test_the_checked_frame_is_never_exported(client, tmp_path, monkeypatch):
     add(client, monkeypatch, media_id, [target(1)], scan_frame=4)
     run = get(client, media_id)['progress']['runId']
     client.put(f'/api/flow/media/{media_id}/scan', json={'runId': run, 'points': [], 'ms': 5})
-    judge(client, media_id, [], {})
+    judge(client, media_id, ['T0001'], {'T0001': 'yes'})
+    preview = client.get(f'/api/flow/media/{media_id}/body-boxes').json()
+    assert preview['frameCount'] == N and preview['scanFrame'] == 4
+    assert [item['frameIndex'] for item in preview['items']] == [2, 3, 5, 6, 7]
     job = export(client, [media_id], step=2)
     with zipfile.ZipFile(io.BytesIO(client.get(job['downloadUrl']).content)) as z:
         assert [s['frameIndex'] for s in json.loads(z.read('manifest.json'))['samples']] == [0, 2, 6, 8, 10]
@@ -555,6 +559,11 @@ def test_differences_are_settled_and_only_then_replace_the_labels(client, tmp_pa
     done = settle(client, media_id, rid, 'T0002', 'yes', [4]).json()['recheck']
     assert done['state'] == 'done' and done['stats'] == {'sperm': 3, 'bothYes': 2, 'firstMissed': 1, 'secondMissed': 0, 'differences': 2} and done['samePerson']
     assert label_count(client, media_id, 'c') == before + 6 - 1  # One sperm more, one frame less.
+    preview = client.get(f'/api/flow/media/{media_id}/body-boxes').json()
+    assert preview['scanFrame'] is None and preview['frameCount'] == N
+    heads = {(item['frameIndex'], item['targetId']) for item in preview['items']}
+    assert (4, 'T0002') not in heads and (5, 'T0002') in heads
+    assert (4, 'T0003') in heads and (4, 'T0004') not in heads
     assert wait(client, media_id)['progress']['yes'] == 3
     misses = client.get('/api/flow/misses').json()['recheck']
     assert misses['videos'] == 1 and misses['firstMissed'] == 1
@@ -657,3 +666,49 @@ def test_an_interrupted_import_finishes_on_retry(client, tmp_path, monkeypatch):
     monkeypatch.setattr(ft, 'redraw', real)
     client.post(f'/api/flow/media/{new}/find', json={})
     assert wait(client, new)['state'] == 'done'
+
+
+def test_full_body_queue_save_conflict_export_and_import(client, tmp_path, monkeypatch):
+    no_scan(monkeypatch)
+    media_id = upload(client, tmp_path, 31)
+    add(client, monkeypatch, media_id, [target(1), target(2, x=200.)], sample='whole')
+    path = f'/api/flow/media/{media_id}/body-boxes'
+    assert client.get(path).status_code == 409
+    judge(client, media_id, ['T0001', 'T0002'], {'T0001': 'yes', 'T0002': 'no'})
+    queue = client.get(path).json()
+    assert len(queue['items']) == 6
+    assert {item['targetId'] for item in queue['items']} == {'T0001'}
+    assert export(client, [media_id], 'head-before-bodies')['state'] == 'ready'
+    incomplete = export(client, [media_id], 'incomplete-body', boxTarget='body')
+    assert incomplete['state'] == 'failed' and '第 3 帧目标 T0001' in incomplete['errorMessage']
+
+    def save(item, box, previous=None):
+        return client.put(f"{path}/{item['frameIndex']}/{item['targetId']}", json={
+            'runId': queue['runId'], 'bbox': box, 'previous': previous,
+        })
+
+    first = queue['items'][0]
+    assert save(first, [0, 0, 8, 8]).status_code == 422
+    assert save({**first, 'targetId': 'T0002'}, [0, 0, W, H]).status_code == 422
+    for item in queue['items']:
+        x1, y1, x2, y2 = item['head']
+        item['bbox'] = [x1 - 5, y1 - 12, x2 + 15, y2 + 8]
+        assert save(item, item['bbox']).json() == {'bbox': item['bbox']}
+    assert save(first, first['bbox']).status_code == 200  # Retrying a successful request.
+    assert save(first, [0, 0, W, H]).status_code == 409
+    assert client.get(path).json()['items'] == queue['items']
+
+    blob = package(client, media_id, key='full-body', boxTarget='body')
+    with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+        manifest = json.loads(archive.read('manifest.json'))
+        assert manifest['boxTarget'] == 'body'
+        sample = next(s for s in manifest['samples'] if s['frameIndex'] == first['frameIndex'])
+        assert sample['objects'] == [{'targetId': 'T0001', 'headBbox': first['head'], 'bbox': first['bbox']}]
+        assert float(archive.read(sample['label']).decode().split()[3]) == pytest.approx((first['bbox'][2] - first['bbox'][0]) / W)
+
+    assert save(first, None, first['bbox']).json() == {'bbox': None}
+    assert client.get(path).json()['items'][0]['bbox'] is None
+    client.delete('/api/track/media/' + media_id)
+    imported = send(client, blob).json()['imported'][0]['mediaId']
+    assert wait(client, imported)['state'] == 'done'
+    assert client.get(f'/api/flow/media/{imported}/body-boxes').json()['items'] == queue['items']

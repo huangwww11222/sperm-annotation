@@ -349,3 +349,59 @@ def test_people_shows_who_passed_and_who_is_reviewing(source):
     review.pass_review(MID, source, INFO, state["reviewId"], 2)
     who = review.people(dirs, {MID: "passed"})[MID]
     assert who["passedBy"] == 2 and who["actorName"] == "B" and who["passedAt"]
+
+
+def test_body_edit_on_existing_head_reopens_only_its_track(source):
+    original = review.load(source, INFO)
+    data = workspace(source)
+    data["bodyAnnotations"] = [dict(frameIndex=0, objectId=1, source="manual",
+                                    bbox=dict(x=8, y=7, width=45, height=60))]
+    save_workspace(source, data)
+    paired = review.load(source, INFO)
+    assert paired[0][0]["bbox"] == original[0][0]["bbox"]
+    assert paired[0][0]["bodyBbox"] == [51.2, 33.6, 339.2, 321.6]
+    assert review.changed_targets(original, paired) == [1]
+    assert review.changed_targets(paired, original) == [1]
+
+
+def test_body_workspace_write_on_ai_head_and_rejected_edits(source, monkeypatch):
+    from fastapi import HTTPException
+    from app import main
+    monkeypatch.setattr(main, 'media_dir', lambda mid: source)
+    (source / 'media.json').write_text(json.dumps({'videoName':'video.avi'}))
+    monkeypatch.setattr(main, 'source_media_info', lambda directory: INFO)
+    saved = workspace(source)
+    saved['manualAnnotations'] = []  # Frame 0, target 1 now comes only from tracking.
+    save_workspace(source, saved)
+    head = review.load(source, INFO)[0][0]
+    mark = dict(frameIndex=0, objectId=1, source='manual', bbox=dict(x=0, y=0, width=50, height=50))
+    patch = dict(expectedRevision=saved['revision'], bodyAnnotations=[mark], manualAnnotations=[], manualBaselines=[])
+    def write(patch, key):
+        return main.save_workspace_state(MID, patch, {'uid': 1}, key)
+    receipt = write(patch, 'add')
+    assert write(patch, 'add')['revision'] == receipt['revision']
+    stored = main.get_workspace_state(MID, {'uid': 1})
+    assert stored['bodyAnnotations'] == [mark] and stored['manualAnnotations'] == stored['manualBaselines'] == []
+    assert review.load(source, INFO)[0][0] == {**head, 'bodyBbox': [0, 0, 320, 240]}
+    for change in [dict(objectId=99), dict(bbox=dict(x=20, y=20, width=5, height=5))]:
+        with pytest.raises(HTTPException) as exc:
+            write({**patch, 'expectedRevision':receipt['revision'], 'bodyAnnotations':[{**mark, **change}]}, 'invalid')
+        assert exc.value.status_code == 422 and workspace(source)['revision'] == receipt['revision']
+    write({**patch, 'expectedRevision':receipt['revision'], 'bodyAnnotations':[]}, 'clear')
+    assert review.load(source, INFO)[0][0] == head
+
+
+def test_body_only_patch_keeps_saved_manual_head_and_baseline(source, monkeypatch):
+    from app import main
+    monkeypatch.setattr(main, 'media_dir', lambda mid: source)
+    monkeypatch.setattr(main, 'source_media_info', lambda directory: INFO)
+    (source / 'media.json').write_text(json.dumps({'videoName':'video.avi'}))
+    state = workspace(source)
+    state['manualBaselines'] = [dict(source='manual', objectId=1, frameIndex=0, bbox=[64, 48, 128, 96])]
+    save_workspace(source, state)
+    mark = dict(frameIndex=0, objectId=1, source='manual', bbox=dict(x=6, y=7, width=50, height=50))
+    main.save_workspace_state(MID, dict(expectedRevision=state['revision'], bodyAnnotations=[mark]), {'uid': 1}, 'body-only')
+    saved = main.get_workspace_state(MID, {'uid': 1})
+    for field in ('manualAnnotations', 'manualBaselines'):
+        assert saved[field] == state[field]
+    assert saved['bodyAnnotations'] == [mark]

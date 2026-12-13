@@ -14,7 +14,7 @@ from .test_review_workflow import task
 
 
 @pytest.fixture
-def package(source, monkeypatch, tmp_path):
+def package(source, monkeypatch, tmp_path, request):
     """A real training ZIP exported with its original video, plus an empty media library."""
     from app import api_common as routes, confirmation_workflow as confirmation
     from .test_training_export import video_file
@@ -27,9 +27,15 @@ def package(source, monkeypatch, tmp_path):
     monkeypatch.setattr(main, 'media_dir', lambda mid: source)
     monkeypatch.setattr(export, 'DATASET_EXPORT_DIR', tmp_path / 'packages')
     monkeypatch.setattr(export, 'enqueue', lambda eid: None)
+    target = getattr(request, 'param', None)
+    if target:
+        state = json.loads((source / 'workspace_state.json').read_text())
+        state['bodyAnnotations'] = [dict(source='manual', frameIndex=0, objectId=1,
+                                         bbox=dict(x=5, y=8, width=45, height=52))]
+        (source / 'workspace_state.json').write_text(json.dumps(state))
     review_pass(source)
     final = direct.freeze(source, video, 'complete-media', 1, 'snapshot', body(source), INFO)['finalVersionId']
-    job = export.create(1, 'export', dict(finalVersionIds=[final], format='yolo', splitRatio=.8, includeSourceVideos=True))
+    job = export.create(1, 'export', dict(finalVersionIds=[final], format='both', splitRatio=.8, includeSourceVideos=True, boxTarget=target or 'head'))
     export.run(job['exportId'])
     zip_path = tmp_path / 'dataset.zip'
     shutil.copyfile(export.download(job['exportId'], 1), zip_path)
@@ -159,3 +165,27 @@ def test_new_video_never_reuses_an_id_whose_review_history_survived_deletion(pac
     assert not main.media_dir('complete-media').exists()
     assert main.allocate_media_id('complete-media') == 'complete-media_001'
     assert main.allocate_media_id('fresh-video') == 'fresh-video'
+
+
+@pytest.mark.parametrize('package', ['head', 'body'], indirect=True)
+def test_paired_boxes_train_and_roundtrip(package):
+    zip_path, frames, tmp_path = package
+    with zipfile.ZipFile(zip_path) as z:
+        manifest = json.loads(z.read('manifest.json'))
+        sample = next(s for s in manifest['samples'] if s['objects'])
+        target = manifest['boxTarget']
+        box = [64, 48, 128, 96] if target == 'head' else [32, 38.4, 320, 288]
+        x1, y1, x2, y2 = box
+        line = list(map(float, z.read(sample['label']).split()))
+        assert line == pytest.approx([0, (x1+x2)/1280, (y1+y2)/960, (x2-x1)/640, (y2-y1)/480])
+        coco = json.loads(z.read(f"annotations/instances_{sample['split']}.json"))
+        assert coco['annotations'][0]['bbox'] == pytest.approx([x1, y1, x2-x1, y2-y1])
+        assert manifest['classNames'] == ['sperm']
+    result = run(zip_path, tmp_path)
+    assert not result['skipped']
+    directory = main.media_dir(result['imported'][0]['mediaId'])
+    _, restored = annotation_completion.source(directory, 1, INFO, require_author=False)
+    assert restored[0][1]['bbox'] == [64, 48, 128, 96]
+    assert restored[0][1]['bodyBbox'] == [32, 38.4, 320, 288]
+    state = json.loads((directory / 'workspace_state.json').read_text())
+    assert state['manualBaselines'][0]['bbox'] == [64, 48, 128, 96]

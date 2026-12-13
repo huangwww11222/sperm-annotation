@@ -38,8 +38,10 @@
 | `GET …/strips/{key}`、`…/scan-image` | `run`、`view=e/r`，同一 run 内不变，可长期缓存 |
 | `PUT …/pages/{page}`、`…/answers/{key}` | 带 `runId`、`revision`、`ms`；409 `FLOW_CONFLICT` / `FLOW_RUN_CHANGED` |
 | `PUT …/scan` | 整帧查漏的点（原图像素） |
+| `GET /api/flow/media/{id}/body-boxes` | 判完后返回 `frameCount`、本轮已查漏的 `scanFrame`（没有则为 null），以及最终确认为精子的有效帧、头框与已保存全身框，坐标为原图像素 xyxy |
+| `PUT /api/flow/media/{id}/body-boxes/{frame}/{target}` | `{runId,bbox,previous}`，两个框均为原图像素 xyxy，`bbox:null` 清除；过期前值返回 409 |
 | `GET /api/flow/misses` | 实测漏标 |
-| `POST/GET/DELETE /api/flow/exports` | `{mediaIds,step,trainRatio,includeSourceVideos}`，需幂等键；没判完 409 `FLOW_NOT_DONE` |
+| `POST/GET/DELETE /api/flow/exports` | `{mediaIds,step,trainRatio,includeSourceVideos,boxTarget}`，需幂等键；没判完 409 `FLOW_NOT_DONE` |
 
 微流控导入与盲复查：
 
@@ -59,7 +61,9 @@
 
 记录目标判定与帧确认的请求显式绑定开始时的 mediaId/reviewId 与目标号或帧号，切换视频或轮次后不发送旧操作的确认。旧审查采用的工作区人工框仍保留 `origin=review_adopted` / `reviewAdoptionKey`，只作历史来源，不再产生。
 
-客户端多人协作仍使用现有工作区 GET/PUT 写入，不增加绕过版本检查的入口。`GET /api/track/workspace/{mediaId}/stamp` 是只读轮询：`{revision,generationId,updatedBy,updatedByName,trackingStamp:[mtimeNs,size]|null,tracking:{userId,userName,status}|null}`；不持全局来源锁、不执行恢复日志，按文件 mtime/大小缓存已解析版本，文件正在替换时返回 503。权威内容仍以完整 GET 为准。新版普通保存仅提交人工框、人工基准、删除规则和 generation；观看状态在本机独立保存。工作区版本 409 的自动合并只基于独立读取基准及最新 GET；每次重算正文后使用新幂等键。反馈/回退等专用接口仍原键恢复，不自动重写。详见 WORKFLOW 的多人协作保存。
+客户端多人协作仍使用现有工作区 GET/PUT 写入，不增加绕过版本检查的入口。`GET /api/track/workspace/{mediaId}/stamp` 是只读轮询：`{revision,generationId,updatedBy,updatedByName,trackingStamp:[mtimeNs,size]|null,tracking:{userId,userName,status}|null}`；不持全局来源锁、不执行恢复日志，按文件 mtime/大小缓存已解析版本，文件正在替换时返回 503。权威内容仍以完整 GET 为准。新版普通保存提交人工头框、人工基准、逐帧全身框、删除规则和 generation；观看状态在本机独立保存。工作区版本 409 的自动合并只基于独立读取基准及最新 GET；每次重算正文后使用新幂等键。反馈/回退等专用接口仍原键恢复，不自动重写。详见 WORKFLOW 的多人协作保存。
+
+工作区可选字段 `bodyAnnotations` 为数组，每项包含 `source: "manual"`、零基 `frameIndex`、正整数 `objectId` 和百分比 `bbox{x,y,width,height}`。新增和重画需要同帧有效头框，并覆盖完整头部。清除全身框时移除该项，头部数据独立保留。旧工作区缺省为空。修改沿用版本校验和幂等键。
 
 ## 追踪与审查证据协议
 
@@ -103,6 +107,7 @@
 | `POST /api/track/import-package` | multipart `file`，可选 `folderPath`（`/api/track/upload` 同样可选，`/api/track/media` 返回 `folderPath`、`sizeBytes`）：含原视频的训练数据集 ZIP。201 `{imported:[{mediaId,videoName,…,objects,emptyFrames}],skipped:[{videoName,reason,mediaId?}]}`；非 ZIP 或非本工具 manifest v2 返回 422，超过 `MAX_PACKAGE_BYTES`（默认 8 GiB）返回 413。规则见 WORKFLOW“导入标注包” |
 | `DELETE /api/track/media/{mediaId}` | 把视频目录移入回收目录 `_trash/`；需要登录。成功返回 `deleted: true, mediaId`；AI 运行、基准引用、新旧存储同名目录返回 409；文件系统失败返回 500 并记录日志，不能伪报成功 |
 | `GET /api/track/video/{mediaId}`、`/api/track/frame/{mediaId}/{fi}` | 原视频、真实指定帧；`?enhance=true` 返回训练复核用的增强灰度图（中值背景相减、增益 8），缓存于 `.frame_cache` |
+| `POST /api/track/body-proposal/{mediaId}` | 需要登录。接收零基 `frameIndex`、原图像素 xyxy 的 `head` 及可选的同帧邻近头框 `otherHeads`。返回 `{bbox,tail,reason}`，建议框和尾迹为原图像素；无法给出建议时 `bbox=null`、`tail=[]`，`reason` 说明原因。此接口只计算建议，用户确认后通过原有工作区或微流控保存接口提交 |
 | `GET / PUT /api/track/workspace/{mediaId}` | 可恢复工作区 |
 | `GET /api/track/deletion-preview/{mediaId}/{objectId}` | 整视频删除预览，按稳定 ID 合并人工和 AI 同帧框，返回真实有效数量 |
 | `POST /api/track/feedback/{mediaId}` | 显式正常/已修正/重置判断；版本校验和原键重试 |
@@ -180,6 +185,8 @@
 | `DELETE /api/datasets/exports/{id}` | 删除本账号已结束任务的 ZIP，任务记录标为 `deleted` 并保留；生成中 409 `EXPORT_RUNNING` |
 | `GET /api/datasets/exports/{id}/download` | 校验当前资格后返回真实 ZIP，支持 Range。除 Bearer 令牌外接受登录时设置的 `annotation-export-session` Cookie（HttpOnly、SameSite=Strict，路径限于 `/api/datasets/exports/`，只能用于下载），所以页面用普通链接下载，令牌不进网址 |
 | `POST /api/export/dataset` | 旧入口拒绝，410 `FINAL_CONFIRMATION_REQUIRED` |
+
+导出预览和创建都接受 `boxTarget`，默认 `head`，可选 `body`。选择全身框时，入选训练帧上未补全的正例返回 422 `INCOMPLETE_BODY_ANNOTATION`。两种范围分别写对应的 YOLO／COCO 坐标，provenance 保留配对的像素 `bbox` 和可选 `bodyBbox`。
 
 创建请求幂等；任务生成状态与资格共同决定是否可下载，不得仅按 ZIP 文件存在就返回。资格与产物规则见 [WORKFLOW.md](WORKFLOW.md)。
 

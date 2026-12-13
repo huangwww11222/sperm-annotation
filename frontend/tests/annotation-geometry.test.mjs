@@ -1,7 +1,33 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {moveBox,resizeBox,hitHandle,revealBoxScroll} from '../../work/annotation-helpers/geometry.js'
+import { readFileSync } from 'node:fs'
+import ts from 'typescript'
+import * as geometry from '../../work/annotation-helpers/geometry.js'
 import {FrameCache} from '../../work/annotation-helpers/frameCache.js'
+const {moveBox,resizeBox,hitHandle,revealBoxScroll} = geometry
+const bodySource = readFileSync(new URL('../src/annotation/bodyCrop.ts', import.meta.url), 'utf8')
+const { outputText } = ts.transpileModule(bodySource, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } })
+const bodyExports = {}
+new Function('exports', 'require', outputText)(bodyExports, () => geometry)
+const { adjustBodyBox, coversHead } = bodyExports
+
+test('body proposal movement preserves size and remains inside the original image', () => {
+  const box = [10.25, 20.5, 34.25, 31.5]
+  assert.deepEqual(adjustBodyBox(box, -200, 200, 120, 90, null), [0, 79, 24, 90])
+  assert.deepEqual(adjustBodyBox(box, 0.5, -0.25, 120, 90, null), [10.75, 20.25, 34.75, 31.25])
+  assert.deepEqual(box, [10.25, 20.5, 34.25, 31.5])
+})
+test('body proposal corners preserve the opposing corner, image bounds and a positive size', () => {
+  const box = [10, 20, 34, 31]
+  assert.deepEqual(adjustBodyBox(box, -200, -200, 120, 90, 'nw'), [0, 0, 34, 31])
+  assert.deepEqual(adjustBodyBox(box, 200, -200, 120, 90, 'ne'), [10, 0, 120, 31])
+  assert.deepEqual(adjustBodyBox(box, -200, 200, 120, 90, 'sw'), [0, 20, 34, 90])
+  assert.deepEqual(adjustBodyBox(box, 200, 200, 120, 90, 'se'), [10, 20, 120, 90])
+  assert.deepEqual(adjustBodyBox(box, 40, 40, 120, 90, 'nw'), [32, 29, 34, 31])
+  assert.equal(coversHead(adjustBodyBox(box, -10, -5, 120, 90, null), [14, 22, 29, 26]), false)
+  assert.equal(coversHead(adjustBodyBox(box, -2, -2, 120, 90, null), [14, 22, 29, 26]), true)
+})
+
 test('pixel hit radius is stable at different zoom/aspect ratios',()=>{
   const box={x:10,y:20,width:5,height:5}
   for(const [w,h] of [[800,450],[2000,500],[450,800]]){

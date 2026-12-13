@@ -92,6 +92,7 @@ docker compose exec backend python -c "import torch; print(torch.__version__, to
 | SAM3_MODEL_HOST_PATH | ./models/sam3；安装容器写入，后端只读挂载 |
 | SAM3_AUTO_DOWNLOAD | true；缺少模型时自动准备本仓库固定 Release，false 使用自备模型 |
 | SAM3_DTYPE / SAM3_TRACK_FRAMES | bfloat16 / 120；仅 GPU 启用推理 |
+| HEAD_DETECTOR_DEVICE | GPU Compose 默认 cuda:0，让点选、边缘、全图抽查及综合标注的头部检测使用容器内第 0 张 GPU；可显式设 cpu。CPU 基础部署继续使用 CPU |
 | PYTORCH_INDEX_URL | GPU wheel 源，默认 cu132；CPU 构建固定使用 CPU wheel |
 | BACKEND_IMAGE / FRONTEND_IMAGE | 源码构建可留空；拉取预构建镜像时必须写实际发布的同版本名称 |
 
@@ -104,6 +105,25 @@ runtime/
 ```
 
 保持旧部署的 `/data/database/app.db` 和 `/data/storage` 挂载位置，新增 `APP_DATA_DIR=/data/database` 使业务日志同样持久化。Docker 标准输出日志限制为 10 MB × 3；业务文件日志也轮转。重建容器不会删除宿主机绑定目录。
+
+### 已有 GPU 部署启用头部检测 GPU
+
+当前 GPU Compose 在 `services.backend.environment` 传入 `HEAD_DETECTOR_DEVICE: ${HEAD_DETECTOR_DEVICE:-cuda:0}`；检测代码原本已支持该变量，因此仅切换设备不需要重建镜像或安装依赖。前提是现有镜像已包含头部检测器和 Ultralytics（例如 611083a）。GPU 不可用或显存不足时不静默降级成 CPU；先检查资源，必要时在根 `.env` 显式设 `HEAD_DETECTOR_DEVICE=cpu` 并重建容器。
+
+如果 `.env` 的 COMPOSE_FILE 使用自己复制的 GPU 覆盖文件（如 `work/deployment/compose.gpu-selected.yaml`），拉取新版官方 compose.gpu.yaml 不会更新该副本。须在**实际使用的文件**中加入同一环境变量，保留原来的 GPU UUID、模型挂载和其他配置；仅在根 `.env` 添加变量并不能让未配置 environment 映射的旧容器读取它。容器只暴露一张 GPU 时，填写 cuda:0，不能填写宿主机上的 cuda:5。不要把自定义覆盖文件替换成默认配置而丢失单卡 UUID 选择。
+
+等待追踪/导出结束、用户保存退出，备份要修改的配置，再执行：
+
+```bash
+docker compose config --quiet
+docker compose up -d --no-deps --no-build --pull never --force-recreate --wait --wait-timeout 180 backend
+docker compose restart frontend
+docker compose exec -T backend python -c "import os,torch; print('detector:',os.getenv('HEAD_DETECTOR_DEVICE')); print('CUDA:',torch.cuda.is_available(),'GPU count:',torch.cuda.device_count())"
+```
+
+普通 restart 不会更新容器环境变量；需要上面的 up 重建容器。后端地址可能随重建变化，因此重启前端刷新 Nginx 上游。配置切换不改变数据库或 Storage 挂载。单 GPU 上 SAM3 与检测器共用显存，实际增量显存和速度须使用同一视频、同一人工端点实测；环境变量和健康检查不代替真实推理验收。
+
+离线升级器托管的 `.offline/current-compose.json` 会保留实际运行环境，不能假设新包自动改变已有设备配置。此类部署需单独核对受管理配置；不要套用上述源码自定义覆盖文件修改步骤。直接运行 Python 的本机开发仍保留 CPU 默认，可在 backend/.env 显式设置 HEAD_DETECTOR_DEVICE=cuda:0。
 
 ## 5. 常用操作与故障定位
 
@@ -308,6 +328,42 @@ bash /opt/sperm-annotation/sperm-annotation-offline/export-audit.sh /opt/sperm-a
 
 ## 7. 迁移现有数据库和 Storage
 
+### 将现有部署归入统一的 sperm 根目录
+
+`scripts/migrate_sperm_root.py` 面向已盘点的 `/data2/huangyongyang` 源码部署，将已知源码、数据、模型、升级目录、SAM3/YOLO项目和交付文件移入 `/data2/huangyongyang/sperm/`，各自原名称不变。默认仅检查/预览，`--apply` 才停机备份并执行；不是Git更新或重新安装。迁移沿用原镜像、Compose项目名、端口、GPU UUID、登录密钥和容器内 `/data` / `/models` 路径，不改数据库内容。此脚本不接管离线托管部署。
+
+脚本检查其他容器挂载和可见宿主机进程，拒绝活动引用、Git worktree、常见Python虚拟环境、符号链接模型快照、目标重名、非同文件系统及未完成更新。实际配置必须与运行容器一致，并明确选择单张GPU UUID。执行前仍须所有用户保存退出，停止精子项目相关训练/独立服务，退出这些目录中的其他终端；进程检查不能证明所有不可见进程均已结束。
+
+```bash
+cd /data2/huangyongyang
+python3 migrate_sperm_root.py
+python3 migrate_sperm_root.py --apply
+```
+
+先读预览并确认通过，再运行第二条。脚本使用更新器相同的锁，停前端后复查任务，停止后端后完整备份database/storage，记录移动日志，再在新路径创建同镜像容器并验证Nginx首页及代理API。只修改当前.env的宿主机路径项和必要的当前JSON配置；不自动改写源码YAML中的硬编码路径，解析后的挂载/环境不一致会恢复并停止。SAM3/YOLO独立项目内部的硬编码数据路径或虚拟环境需要单独核对，不能将标注服务健康视为训练环境验收。
+
+成功后：
+
+```bash
+cd /data2/huangyongyang/sperm/sperm-annotation
+docker compose ps
+python3 /data2/huangyongyang/sperm/update_3090.py --deployment /data2/huangyongyang/sperm/sperm-annotation --check
+```
+
+后续所有更新命令显式传新 `--deployment`，代码包/前端包的绝对路径也使用新sperm根目录；如果此前已归档至deploy，则脚本位于 `sperm/deploy/tools/update_3090.py`。不要再使用脚本旧的默认项目路径。原ACL随同文件系统内重命名保留，新sperm父目录提供通行权限；其他开发账号须为新Git仓库路径重新设置自己的safe.directory。
+
+迁移记录、同批数据备份及失败前的新数据副本在 `sperm/.migration/`，限制为所有者访问。历史升级备份保留原样，其中包含旧路径；不得直接把迁移前备份交给普通更新器回滚，需结合迁移记录专门恢复。本次迁移不是历史备份路径的批量改写。
+
+失败会尝试恢复原目录与同批数据库/storage。若主机中断或自动恢复未完成，用当前仍存在的脚本路径运行 `--recover`：
+
+```bash
+MIGRATOR=/data2/huangyongyang/sperm/migrate_sperm_root.py
+[ -f "$MIGRATOR" ] || MIGRATOR=/data2/huangyongyang/migrate_sperm_root.py
+python3 "$MIGRATOR" --recover
+```
+
+不要删除迁移记录或自行覆盖同名目录。已完成或已恢复的迁移记录会阻止重复执行；如需新的迁移尝试，先核对并归档原记录。当前验证为临时真实文件移动/SQLite备份恢复及模拟Docker/锁，尚无真实Linux Compose与GPU验收，部署方必须先执行只读预检查并核对实际数据。
+
 先停旧后端和新后端，完整备份，确认没有写入或 Tracking：
 
 ```bash
@@ -319,6 +375,58 @@ docker compose stop
 启动会增量建表，不删除 A/B/F 历史。缺少完整快照的旧任务保持只读，不能猜测补帧。已有数据若记录了跨机器绝对路径，需要确认原视频能按媒体 ID 找到后再做业务验收，不能以登录成功代替迁移成功。
 
 ## 8. 更新、备份与恢复
+
+### 已有 Git + Compose 部署的快速更新脚本
+
+`scripts/update_server.py` 用于 Linux 上已有的 main 分支源码部署，默认目录 `/data2/huangyongyang/sperm-annotation`。可将这个单文件另存为服务器上的 `update_3090.py`；它依赖**原项目中已有**的 `scripts/offline_update.py`，无需 pip 安装。Python 3.10+、Git、Docker Compose 和可读写实际数据目录的权限需已具备；它不用于首次安装，也不接管 `.offline` 管理的部署。
+
+先通知所有使用者保存退出，确保统计导出和下载完成；脚本能自动检查追踪和训练集导出，但不能从独立进程读取统计导出的内存任务。配置、数据和镜像操作均在服务器进行，本地仅需传脚本。可在 tmux 中执行，断开 SSH 后重新 attach 查看。
+
+```bash
+# 首次建议先检查；不联网拉取、不构建、不停止服务。
+python3 /data2/huangyongyang/update_3090.py --check
+# 正式更新；默认使用上述项目目录。
+python3 /data2/huangyongyang/update_3090.py
+# 其他部署目录可以显式指定。
+python3 /路径/update_3090.py --deployment /原项目目录
+```
+
+脚本核对运行中后端源码与本地 Git/上次部署记录的指纹，拒绝未知运行版本、脏工作区、降级、兼容契约变化、配置漂移或磁盘不足；不执行 reset、stash、git clean 或模型重新下载。fetch 后固定 origin/main 的提交，快进源码，使用保留的自定义 GPU 配置构建前后端镜像，不加 --pull。新的环境、端口、挂载、GPU 分配等保护项与旧配置不同会停止，须先人工审查，不会悄悄覆盖原设置。
+
+构建期间旧服务继续运行，输出实时写入脚本打印的私有日志；可以另开终端 `tail -f /实际日志路径`。构建和预检成功后关闭前端入口，复查后台任务并停止后端，完整复制 database/storage、校验 SQLite，随后切换到固定新镜像并检查首页和代理 API。成功后只更新原 `.env` 的 BACKEND_IMAGE / FRONTEND_IMAGE 为本次唯一镜像标签，其他配置不变；普通 docker compose 命令继续有效。浏览器需 Ctrl+F5，并核对原账号、标注及真实追踪/导出。
+
+更新子进程保留终端的大小写 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY / NO_PROXY、证书与 Git 配置环境变量，但不继承 COMPOSE_FILE、BACKEND_IMAGE 等部署覆盖值。若终端 `git ls-remote origin refs/heads/main` 成功、旧脚本却在 fetch 时连接 GitHub 超时，先替换为最新脚本，并在该成功终端中执行；已有 tmux 会话的代理环境可能与新 SSH 会话不同。fetch 失败发生在构建和停机之前，旧服务继续运行，修复网络后直接重试；不要关闭 TLS 校验或重置业务数据。
+
+#### 从本地上传源码，跳过服务器 GitHub 拉取
+
+交付文件可集中到 `/data2/huangyongyang/deploy/`：更新工具放 `tools/`，代码bundle与编译前端ZIP按提交放 `packages/<提交号>/`，旧安装ZIP放 `archives/`，ACL备份放 `permissions/`。更新命令中的脚本、--git-bundle和--frontend-bundle使用对应新绝对路径即可；项目、database/storage、模型及 `<项目名>-updates/` 的实际运行路径保持原位。整理只归档交付文件，不迁移业务目录或重启服务，更新/恢复任务结束后进行。
+
+本地可制作增量 Git bundle，将它和最新 `update_3090.py` 一起上传。bundle 只含指定分支已提交的改动，不打包未提交文件、.env、视频、数据库或 SAM3 目录；以服务器已具备的提交作为前置条件。例：服务器运行 b291a7a、本地 main 已到目标版本时，在本地仓库执行 `git bundle create output/deployment/source.bundle main ^b291a7a`。不要把服务器没有的提交作为前置条件；完整 Git 历史不等于需要上传全部历史。
+
+上传后，在服务器运行：
+
+```bash
+python3 /data2/huangyongyang/update_3090.py --git-bundle /data2/huangyongyang/source.bundle --check
+python3 /data2/huangyongyang/update_3090.py --git-bundle /data2/huangyongyang/source.bundle
+```
+
+若服务器在 npm ci 下载阶段超时，可另上传与目标提交一致的已编译前端 ZIP，并在上述命令中追加 `--frontend-bundle /绝对路径/frontend-dist.zip`。脚本检查清单格式 annotation-frontend-dist-v1、提交号、所有文件 SHA256 和源码中的 nginx.conf，拒绝坏路径或错误版本；随后跳过前端 Node/npm 阶段，只基于已有 nginx:1.27-alpine 镜像复制静态文件。后端仍正常构建，已有依赖缓存可复用。此方式不承诺后端缺失依赖或基础镜像也完全离线。前端包必须由可信发布方在目标源码上完成构建，不能用旧 dist 冒充新版本。
+
+静态前端构建上下文的公开目录必须为755、文件为644，生成的镜像也会给Nginx静态目录添加读取/目录通行权限。更新进程的umask仍为077以保护密钥和备份，不能让它导致COPY后的页面只有root可读。旧脚本若在网页健康检查时出现403并已自动回滚，替换更新脚本后使用同批代码包及前端包重试；不必重编译前端，不要对整个项目或数据目录执行chmod 777。
+
+先预检查通过，再执行第二条；团队应已保存退出。脚本验证包及其前置提交，直接从文件读取 main，继续沿用版本祖先、配置保护、构建、备份与恢复检查，不访问 origin；不支持带新包执行 --recover。缺失/损坏包或前置提交缺失时停止，不会自动改用联网拉取。更新完成后仍可使用原 GitHub origin 继续开发；该包固定在打包提交，不会自动包含以后新提交。此方式仍在服务器构建镜像，构建依赖下载未必离线；完全离线交付应使用完整镜像包流程。
+
+备份、旧镜像标记与版本状态存放在项目的**同级** `<项目名>-updates/`，例如 `/data2/huangyongyang/sperm-annotation-updates/`；不进入 Git 或 Docker build context。完整视频备份可能耗时，不能把“快速更新”理解为跳过备份。配置备份含密钥，默认限制访问，不外传。
+
+切换失败会尝试恢复原镜像；新后端启动过时恢复同批旧 database/storage，并在原目录旁保留恢复前的数据副本。自动恢复未完成或主机意外中断后，脚本保留 pending.json，禁止开始新更新。使用：
+
+```bash
+python3 /data2/huangyongyang/update_3090.py --recover
+```
+
+恢复后新产生的数据只保留在副本中，不会自动并入旧数据库。备份目录含当次脚本和配套 helper；必要时运行该目录内的 `update_server.py --deployment /原项目目录 --recover`。如果恢复在目录复制/换名期间再次中断，工具可能为防覆盖而停止，需人工核对各副本，不能删除目录或 pending.json 强行绕过。此工具没有自动删除旧镜像/备份或自动清理磁盘的功能。
+
+当前只完成隔离文件和模拟 Docker/Git 的事务测试；无本机 Docker，尚未完成隔离 Compose 容器或实际 3090 验收。正式服务器先执行 --check，健康通过仍需真实视频验收；不把模拟测试视为实际部署验证。
 
 联网源码部署：安排停写，完整备份实际 database、storage、`.env` 和模型来源，更新至已验收的源码标签后运行 `deploy.sh` / `deploy.ps1`；预构建方式改 `.env` 镜像版本后 pull/up。源码和数据分开存放，不对业务目录执行 git clean。SQLite 有 WAL 时不能只复制 app.db；停后端后备份整个数据库目录。
 
