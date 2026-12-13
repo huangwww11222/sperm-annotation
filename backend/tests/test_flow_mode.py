@@ -712,3 +712,83 @@ def test_full_body_queue_save_conflict_export_and_import(client, tmp_path, monke
     imported = send(client, blob).json()['imported'][0]['mediaId']
     assert wait(client, imported)['state'] == 'done'
     assert client.get(f'/api/flow/media/{imported}/body-boxes').json()['items'] == queue['items']
+
+
+def test_rescreen_includes_half_and_rejects_lower_detector_scores(monkeypatch):
+    from app import flow_rescreen, head_click
+    boxes = [[0, 0, 10, 10, score] for score in (.49, .5, .51)]
+    monkeypatch.setattr(head_click, 'detect_batch', lambda images, conf, caller: [boxes])
+    assert flow_rescreen.detect_candidates([None]) == [boxes[1:]]
+
+
+def rescreen(client, entries, key='reprocess'):
+    return client.post('/api/flow/rescreen', json={'videos': entries},
+                       headers={**HEADERS, 'Idempotency-Key': key})
+
+
+def test_rescreen_only_untouched_videos(client, tmp_path, monkeypatch):
+    no_scan(monkeypatch)
+    ids = [upload(client, tmp_path, i) for i in (30, 60, 90, 120)]
+    for mid in ids:
+        add(client, monkeypatch, mid, [target(1, score=.35), target(2, score=.5)])
+    fresh, picked, answered, scanned = ids
+    page(client, picked, 0, ['T0001'])
+    judge(client, answered, ['T0001'], {'T0001': 'yes'})
+    run = get(client, scanned)['progress']['runId']
+    assert client.put(f'/api/flow/media/{scanned}/scan', json={'runId': run, 'points': [], 'ms': 20}).is_success
+    before = {mid: get(client, mid) for mid in ids}
+    entries = [{'mediaId': mid, 'runId': before[mid]['progress']['runId']} for mid in ids]
+    monkeypatch.setattr(ft, 'find', fake_find([target(2, score=.5)]))
+    response = rescreen(client, entries + entries[:1])
+    assert response.status_code == 202, response.text
+    result = response.json()
+    assert result['queued'] == [fresh] and set(result['skipped']) == set(ids[1:])
+    assert rescreen(client, entries + entries[:1]).json() == result
+    assert rescreen(client, entries[1:]).status_code == 409
+    assert wait(client, fresh)['progress']['targets'] == 1
+    assert get(client, fresh)['pages'][0][0]['key'] == 'T0002'
+    assert rescreen(client, entries[:1], 'stale').json()['queued'] == []
+    for mid in ids[1:]:
+        assert get(client, mid) == before[mid]
+
+
+def test_rescreen_failure_and_concurrent_pick_keep_old_run(client, tmp_path, monkeypatch):
+    no_scan(monkeypatch)
+    mid = upload(client, tmp_path, 87)
+    add(client, monkeypatch, mid, [target(1)])
+    before = get(client, mid)
+    run = before['progress']['runId']
+    entries = [{'mediaId': mid, 'runId': run}]
+
+    def failed_detector(*args, **kwargs):
+        return {**fake_find([target(2)])(*args, **kwargs), 'detector': 'failed'}
+
+    monkeypatch.setattr(ft, 'find', failed_detector)
+    assert rescreen(client, entries).json()['queued'] == [mid]
+    assert wait(client, mid)['task']['status'] == 'failed'
+    assert get(client, mid) == before
+
+    def concurrent_edit(*args, **kwargs):
+        store.save_page(mid, run, 0, ['T0001'], 100, 0, 1)
+        return fake_find([target(3)])(*args, **kwargs)
+
+    monkeypatch.setattr(ft, 'find', concurrent_edit)
+    assert rescreen(client, entries, 'retry').json()['queued'] == [mid]
+    wait(client, mid)
+    assert get(client, mid)['picks']['0']['picked'] == ['T0001']
+    assert get(client, mid)['progress']['runId'] == run
+
+
+def test_rescreen_interrupted_swap_restores_published_files(client, tmp_path, monkeypatch):
+    from app import flow_rescreen
+    mid = upload(client, tmp_path, 123)
+    add(client, monkeypatch, mid, [target(1)])
+    directory = main.media_dir(mid)
+    stage = directory / flow_rescreen.STAGING
+    stage.mkdir()
+    (stage / 'task').write_text('interrupted')
+    (directory / 'flow').rename(stage / 'previous')
+    (directory / 'flow').mkdir()
+    flow_rescreen.recover(directory)
+    assert ft.read_record(directory)['runId'] == get(client, mid)['progress']['runId']
+    assert not stage.exists()

@@ -37,7 +37,12 @@ const takeTime = () => { const ms = spent; spent = 0; return ms }
 
 // ------------------------------------------------------------------ drafts: choices not handed in yet survive a reload
 
-const draftKey = (d: FlowDetail) => `flow-draft:${useAuth().user.value?.id ?? ''}:${d.mediaId}:${d.progress.runId}`
+const draftKey = (d: Pick<FlowDetail, 'mediaId' | 'progress'>) => `flow-draft:${useAuth().user.value?.id ?? ''}:${d.mediaId}:${d.progress.runId}`
+function hasDraft(item: FlowItem) {
+  if (!item.progress) return false
+  try { return !!localStorage.getItem(draftKey({ mediaId: item.mediaId, progress: item.progress })) }
+  catch { return true }
+}
 function readDraft(d: FlowDetail): { picks: Record<string, string[]>; points: number[][] } {
   try { const value = JSON.parse(localStorage.getItem(draftKey(d)) || 'null'); if (value?.picks && Array.isArray(value.points)) return value } catch (error) { console.warn('[flow.draft_unreadable]', error) }
   return { picks: {}, points: [] }
@@ -310,6 +315,7 @@ async function removeVideo(item: FlowItem) {
 const openNext = () => { const next = nextTodo(items.value, currentId.value); return next ? open(next.mediaId) : Promise.resolve(false) }
 
 export const useFlow = () => ({
+  hasDraft,
   items, listReady, listError, current, currentId, detail, loading, loadError, step, page, card, cards, view, playing,
   picked, answers, dropped, points, unsaved, sending, saveError, finding,
   load, startPolling, startClock, open, openNext, reload, goTo, flush,

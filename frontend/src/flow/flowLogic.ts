@@ -5,6 +5,7 @@ export type FlowAnswer = 'yes' | 'no' | 'unsure'
 export type FlowStep = 'scan' | 'wall' | 'cards' | 'done'
 
 export interface FlowProgress {
+  rescreenThreshold?: number
   runId: string; targets: number; pages: number; pagesDone: number; second: number | null; secondDone: number
   yes: number; unsure: number; scanNeeded: boolean; scanDone: boolean; state: FlowStep
   lostFrames?: number; detector?: 'ok' | 'none' | 'failed'; unsteady?: boolean; slow?: boolean
@@ -15,12 +16,18 @@ export interface FlowRecheckStats { sperm: number; bothYes: number; firstMissed:
 export interface FlowRecheck { id: string; state: 'open' | 'settling' | 'done'; startedBy: number; progress: FlowProgress; samePerson: boolean; stats?: FlowRecheckStats }
 export interface FlowVerdict { answer: FlowAnswer; dropped: number[] }
 export interface FlowDifference extends FlowTile { first: FlowVerdict; second: FlowVerdict; settled: (FlowVerdict & { revision: number }) | null }
-export interface FlowTask { taskId: string; status: string; stage: string; message: string; processedFrames: number | null; totalFrames: number | null }
+export interface FlowTask { taskId: string; status: string; stage: string; message: string; processedFrames: number | null; totalFrames: number | null; rescreen?: boolean }
 export interface FlowItem {
   mediaId: string; videoName: string; folderPath: string; sample: string; frameCount: number; fps: number
   width: number; height: number; sizeBytes: number; task: FlowTask | null; state: FlowState; progress: FlowProgress | null
   recheck?: FlowRecheck | null; imported?: boolean
 }
+export function canRescreen(item: FlowItem) {
+  const p = item.progress
+  return !!p && !item.imported && !item.recheck && item.state !== 'finding'
+    && !p.pagesDone && !p.secondDone && !p.scanDone && p.rescreenThreshold !== 0.5
+}
+
 export interface FlowTile { key: string; n: number; best: number; frames: number[] }
 
 export const ANSWERS: { key: FlowAnswer; label: string; tone: string }[] = [
@@ -55,12 +62,14 @@ export function nextDifference(list: FlowDifference[], from: number): number {
 /** The one line under a video's name. */
 export function stateText(item: FlowItem): { text: string; tone: 'muted' | 'busy' | 'todo' | 'ok' | 'bad' } {
   const p = item.progress, percent = `${Math.round(donePart(item) * 100)}%`
+  if (item.task?.rescreen && item.task.status === 'failed') return { text: '重筛失败 · 可重试', tone: 'bad' }
+  if (item.task?.rescreen && item.state === 'finding') return { text: item.task.status === 'queued' ? '重筛排队中' : `正在重筛 ${percent}`, tone: 'busy' }
   if (item.state === 'finding') return { text: item.task?.status === 'queued' ? '排队找目标' : item.task?.stage === 'linking' ? '正在连成目标' : item.task?.stage === 'drawing' ? `准备小图 ${percent}` : `找目标 ${percent}`, tone: 'busy' }
   if (item.state === 'failed') return { text: '找目标失败', tone: 'bad' }
   if (item.state === 'new' || !p) return { text: '还没找目标', tone: 'muted' }
   if (item.state === 'done') return { text: `判完 · ${p.yes} 个精子${recheckText(item.recheck)}`, tone: 'ok' }
   const started = p.pagesDone || p.secondDone || p.scanDone
-  if (!started) return { text: `待判 · ${p.targets} 个目标`, tone: 'todo' }
+  if (!started) return { text: `待判 · ${p.targets} 个目标${p.rescreenThreshold === 0.5 ? ' · 已重筛' : ''}`, tone: 'todo' }
   return { text: `判了 ${percent}`, tone: 'todo' }
 }
 

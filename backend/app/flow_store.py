@@ -141,29 +141,33 @@ def _pool(c, media_id: str) -> list[tuple[str, str, str]]:
 
 def publish_run(media_id: str, record: dict) -> None:
     """Make the targets just found the current round of this video."""
+    with closing(connect()) as c, c:
+        c.execute('BEGIN IMMEDIATE')
+        publish_in_transaction(c, media_id, record)
+
+
+def publish_in_transaction(c, media_id: str, record: dict) -> None:
     run_id, keys = record['runId'], [item['id'] for item in record['targets']]
     seed = int(hashlib.sha256((media_id + run_id).encode()).hexdigest()[:12], 16)
     rng = random.Random(seed)
-    with closing(connect()) as c, c:
-        c.execute('BEGIN IMMEDIATE')
-        old = c.execute('SELECT 1 FROM flow_runs WHERE media_id=? AND run_id=?', (media_id, run_id)).fetchone()
-        if not old:
-            plants = {}
-            pool = _pool(c, media_id) if keys else []
-            if len(pool) >= PLANT_POOL:
-                number = len(keys)
-                for source in rng.sample(pool, min(PLANTS, max(1, len(keys) // PAGE))):
-                    number += 1
-                    plants[f'T{number:04d}'] = list(source)
-            order = keys + list(plants)
-            rng.shuffle(order)
-            info = {name: record.get(name) for name in ('lostFrames', 'detector', 'unsteady', 'slow', 'scanFrame', 'frameCount', 'width', 'height')}
-            c.execute('INSERT INTO flow_runs(media_id,run_id,target_count,order_json,plants_json,scan_needed,second_json,info_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)',
-                      (media_id, run_id, len(keys), packed(order), packed(plants), int(seed % SCAN_EVERY == 0 and record['frameCount'] >= 5),
-                       None, packed(info), now()))
-            if not order:
-                c.execute('UPDATE flow_runs SET second_json=? WHERE media_id=? AND run_id=?', ('[]', media_id, run_id))
-        c.execute('UPDATE flow_media SET run_id=? WHERE media_id=?', (run_id, media_id))
+    old = c.execute('SELECT 1 FROM flow_runs WHERE media_id=? AND run_id=?', (media_id, run_id)).fetchone()
+    if not old:
+        plants = {}
+        pool = _pool(c, media_id) if keys else []
+        if len(pool) >= PLANT_POOL:
+            number = len(keys)
+            for source in rng.sample(pool, min(PLANTS, max(1, len(keys) // PAGE))):
+                number += 1
+                plants[f'T{number:04d}'] = list(source)
+        order = keys + list(plants)
+        rng.shuffle(order)
+        info = {name: record.get(name) for name in ('lostFrames', 'detector', 'unsteady', 'slow', 'scanFrame', 'frameCount', 'width', 'height')}
+        c.execute('INSERT INTO flow_runs(media_id,run_id,target_count,order_json,plants_json,scan_needed,second_json,info_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+                  (media_id, run_id, len(keys), packed(order), packed(plants), int(seed % SCAN_EVERY == 0 and record['frameCount'] >= 5),
+                   None, packed(info), now()))
+        if not order:
+            c.execute('UPDATE flow_runs SET second_json=? WHERE media_id=? AND run_id=?', ('[]', media_id, run_id))
+    c.execute('UPDATE flow_media SET run_id=? WHERE media_id=?', (run_id, media_id))
 
 
 def restore_run(media_id: str, record: dict, judged: dict) -> None:
@@ -288,7 +292,7 @@ def _progress(c, media_id: str, run) -> dict:
         'runId': run_id, 'targets': run['target_count'], 'pages': pages, 'pagesDone': pages_done,
         'second': len(second) if second is not None else None, 'secondDone': len(live),
         'yes': sum(v == 'yes' for v in live.values()), 'unsure': sum(v == 'unsure' for v in live.values()),
-        'scanNeeded': bool(run['scan_needed']), 'scanDone': scan_done, **{k: v for k, v in json.loads(run['info_json']).items() if k in ('lostFrames', 'detector', 'unsteady', 'slow')},
+        'scanNeeded': bool(run['scan_needed']), 'scanDone': scan_done, **{k: v for k, v in json.loads(run['info_json']).items() if k in ('lostFrames', 'detector', 'unsteady', 'slow', 'rescreenThreshold')},
         'lastActorId': last['actor_id'] if last else None, 'lastActivityAt': last['updated_at'] if last else None,
         'state': _state(pages, pages_done, second, len(live), bool(run['scan_needed']), scan_done),
     }

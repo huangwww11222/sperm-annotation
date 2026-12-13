@@ -128,7 +128,9 @@ def startup() -> None:
         media_reimport.recover(root)
         from .tracking_restart import recover as recover_tracking_restart
         recover_tracking_restart(root)
+    from . import flow_rescreen
     for directory in iter_media_dirs():
+        flow_rescreen.recover(directory)
         annotation_state.recover_pause_publication(directory)
     DATASET_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
     print("=" * 70)

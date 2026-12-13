@@ -7,7 +7,7 @@ import { prepareImport } from '../stores/importQueue'
 import { useFlow } from '../stores/flow'
 import { byFolder, donePart, stateText, type FlowItem } from './flowLogic'
 
-const emit = defineEmits<{ open: [item: FlowItem]; move: [] }>()
+const emit = defineEmits<{ open: [item: FlowItem]; move: []; rescreen: [] }>()
 const flow = useFlow()
 const { items, listReady, listError, currentId } = flow
 const search = ref(''), todoOnly = ref(false)
@@ -30,6 +30,7 @@ const judged = (item: FlowItem) => !!item.progress && (item.progress.pagesDone >
       <button class="btn-secondary" title="选择一个文件夹，导入里面的全部视频" @click="folderInput?.click()">文件夹</button>
       <button class="btn-secondary" title="导入别人从微流控页导出的 ZIP（导出时要勾选“包含原视频”）" data-testid="flow-import-package" @click="packageInput?.click()">标注包</button>
       <button class="btn-secondary" data-testid="flow-move-in" title="把标注列表里的视频改成按微流控判" @click="emit('move')">从标注列表移入</button>
+      <button class="btn-secondary" :disabled="!listReady || !!listError" @click="emit('rescreen')">批量重筛</button>
       <input ref="videoInput" type="file" accept="video/*" multiple hidden data-testid="flow-video-input" @change="pickedFiles" />
       <input ref="packageInput" type="file" accept=".zip" multiple hidden data-testid="flow-package-input" @change="pickedFiles" />
       <input ref="folderInput" type="file" hidden data-testid="flow-folder-input" @change="pickedFiles" />

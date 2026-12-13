@@ -5,6 +5,8 @@ import logging
 import tempfile
 import time
 import uuid
+from contextlib import closing
+from threading import Lock
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -13,7 +15,8 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import Field
 
-from . import flow_bodies, flow_export, flow_recheck, flow_store as store
+from . import flow_bodies, flow_export, flow_recheck, flow_rescreen, flow_store as store
+from .db import connect
 from .api_common import Key, LoggedRoute, Model, User
 from .auth import current_download_user
 from .review_workflow import ReviewError
@@ -35,6 +38,15 @@ class AddMedia(Model):
 
 class MediaList(Model):
     mediaIds: list[MediaId] = Field(min_length=1, max_length=2000)
+
+
+class RescreenVideo(Model):
+    mediaId: MediaId
+    runId: str = Field(pattern='^[A-Za-z0-9_-]{1,64}$')
+
+
+class Rescreen(Model):
+    videos: list[RescreenVideo] = Field(min_length=1, max_length=500)
 
 
 class Find(Model):
@@ -92,7 +104,7 @@ def _latest_tasks() -> dict[str, dict]:
 
 
 def _public(task: dict | None) -> dict | None:
-    return {k: task.get(k) for k in ('taskId', 'status', 'stage', 'message', 'processedFrames', 'totalFrames')} if task else None
+    return {k: task.get(k) for k in ('taskId', 'status', 'stage', 'message', 'processedFrames', 'totalFrames', 'rescreen')} if task else None
 
 
 @router.get('/media')
@@ -171,7 +183,7 @@ def _detect(images):
     return head_click.detect_batch(images, caller='flow')
 
 
-def _run_find(task_id: str, media_id: str) -> None:
+def _run_find(task_id: str, media_id: str, expected_run: str | None = None) -> None:
     from . import flow_import, flow_targets, main
     from .media_reimport import source_sha
     began = time.perf_counter()
@@ -185,7 +197,11 @@ def _run_find(task_id: str, media_id: str) -> None:
         info = main.source_media_info(directory)
         report = lambda **patch: main._set_task(task_id, elapsedSeconds=round(time.perf_counter() - began, 1), **patch)
         sha256, waiting = source_sha(directory, video), flow_import.pending(directory)
-        if waiting:
+        if expected_run:
+            if waiting:
+                raise ReviewError('FLOW_IMPORT_PENDING', '正在导入标注包，已跳过')
+            record = flow_rescreen.run(task_id, media_id, expected_run, directory, video, info, sha256, report)
+        elif waiting:
             record = flow_import.finish(media_id, directory, video, waiting, sha256, report)
         else:
             record = flow_targets.find(directory, video, info, sha256, _detect, progress=report)
@@ -199,7 +215,15 @@ def _run_find(task_id: str, media_id: str) -> None:
         main._set_task(task_id, status='failed', stage='failed', message=message)
 
 
+_queue_lock = Lock()
+
+
 def _queue(media_id: str, actor: int, request_key: str, only_new: bool = False) -> dict | None:
+    with _queue_lock:
+        return _enqueue(media_id, actor, request_key, only_new=only_new)
+
+
+def _enqueue(media_id, actor, request_key, *, only_new=False, expected_run=None, frames=None):
     from . import main
     if main.tracking_is_busy(media_id):
         if only_new:
@@ -210,13 +234,44 @@ def _queue(media_id: str, actor: int, request_key: str, only_new: bool = False) 
     directory = main.media_dir(media_id)
     if not main.find_video(directory):
         raise ReviewError('MEDIA_NOT_FOUND', '视频不存在', 404)
-    frames = int(main.source_media_info(directory)['frameCount'])
+    frames = frames or int(main.source_media_info(directory)['frameCount'])
     task_id = uuid.uuid4().hex
     main._set_task(task_id, taskId=task_id, kind='flow', status='queued', stage='queued', message='queued', mediaId=media_id, startFrame=0,
-                   maxFrames=frames, totalFrames=frames, userId=actor, requestKey=request_key, requestHash='flow')
-    main.TRACK_EXECUTOR.submit(_run_find, task_id, media_id)
+                   maxFrames=frames, totalFrames=frames, userId=actor, requestKey=request_key, requestHash='flow', rescreen=bool(expected_run))
+    try:
+        main.TRACK_EXECUTOR.submit(_run_find, task_id, media_id, expected_run)
+    except RuntimeError:
+        main._set_task(task_id, status='failed', message='排队失败，请重试')
+        raise ReviewError('FLOW_QUEUE_FAILED', '排队失败，请重试', 503)
     log.info('flow.queued task=%s media=%s frames=%s actor=%s', task_id, media_id, frames, actor)
     return {'taskId': task_id, 'status': 'queued'}
+
+
+@router.post('/rescreen', status_code=202)
+def rescreen(body: Rescreen, user: User, key: Key):
+    from . import main
+    actor = user['uid']
+    videos = {entry.mediaId: entry.runId for entry in body.videos}
+    with _queue_lock, closing(connect()) as c:
+        with main.TASK_LOCK:
+            previous = next((t for t in main.TASKS.values() if t.get('userId') == actor and t.get('requestKey') == key), None)
+            if previous:
+                if previous.get('videos') != videos:
+                    raise ReviewError('IDEMPOTENCY_KEY_REUSED', '同一重试标识不能用于不同请求')
+                return previous['result']
+        queued, skipped = [], {}
+        for mid, run_id in videos.items():
+            try:
+                info = flow_rescreen.check(c, mid, run_id)
+                _enqueue(mid, actor, '', expected_run=run_id, frames=info['frameCount'])
+                queued.append(mid)
+            except ReviewError as exc:
+                skipped[mid] = exc.message
+        result = {'queued': queued, 'skipped': skipped}
+        main._set_task(uuid.uuid4().hex, kind='flow-rescreen-batch', userId=actor, requestKey=key,
+                       videos=videos, status='success', result=result)
+    log.info('flow.rescreen_batch actor=%s queued=%d skipped=%d', actor, len(queued), len(skipped))
+    return result
 
 
 @router.post('/media/{media_id}/find', status_code=202)

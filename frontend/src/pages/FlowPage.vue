@@ -13,6 +13,7 @@ import FlowDone from '../flow/FlowDone.vue'
 import FlowExport from '../flow/FlowExport.vue'
 import FlowLibrary from '../flow/FlowLibrary.vue'
 import FlowMove from '../flow/FlowMove.vue'
+import FlowRescreen from '../flow/FlowRescreen.vue'
 import FlowScan from '../flow/FlowScan.vue'
 import FlowWall from '../flow/FlowWall.vue'
 import { ANSWERS, donePart, nextTodo, stateText, type FlowItem, type FlowStep } from '../flow/flowLogic'
@@ -27,6 +28,7 @@ import '../flow/flow.css'
 const flow = useFlow()
 const { items, current, detail, loading, loadError, step, mode, view, playing, unsaved, sending, saveError } = flow
 const drawer = ref(true), moving = ref(false), exporting = ref(false)
+const rescreening = ref(false)
 
 const bodies = ref<FlowBodies | null>(null), preview = ref<FlowBodies | null>(null), framesLoading = ref(false)
 const labelMedia = ref('')
@@ -107,7 +109,7 @@ const jump = (key: FlowStep) => { if (key !== step.value) flow.goTo(key) }
 
 const wall = ref<InstanceType<typeof FlowWall> | null>(null), cards = ref<InstanceType<typeof FlowCards> | null>(null), scan = ref<InstanceType<typeof FlowScan> | null>(null), compare = ref<InstanceType<typeof FlowCompare> | null>(null)
 function keydown(event: KeyboardEvent) {
-  if (labelCanvasOpen.value || event.ctrlKey || event.metaKey || event.altKey || helpOpen.value || moving.value || exporting.value || importPlan.value || confirmRequest.value) return
+  if (labelCanvasOpen.value || event.ctrlKey || event.metaKey || event.altKey || helpOpen.value || moving.value || exporting.value || rescreening.value || importPlan.value || confirmRequest.value) return
   const target = event.target as HTMLElement
   if (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return
   const key = event.key.toLowerCase(), act = (run: () => unknown) => { event.preventDefault(); if (!event.repeat) run() }
@@ -186,7 +188,7 @@ const letGo = (event: MouseEvent) => { if (event.detail > 0) (document.activeEle
       <span v-else-if="detail && !saveError" class="save-indicator">已保存</span>
       <button class="btn-primary flow-export-open" data-testid="flow-export-open" :disabled="bodySaving" @click="exporting = true"><AppIcon name="upload" :size="15" />导出数据集</button>
     </template>
-    <template #drawer><FlowLibrary @open="select" @move="moving = true" /></template>
+    <template #drawer><FlowLibrary @open="select" @move="moving = true" @rescreen="rescreening = true" /></template>
     <template #canvas>
       <HeadFramePreview v-if="preview" :media-id="labelMedia" back-label="返回判定"
         :width="preview.width" :height="preview.height" :frame-count="preview.frameCount" :scan-frame="preview.scanFrame"
@@ -230,5 +232,6 @@ const letGo = (event: MouseEvent) => { if (event.detail > 0) (document.activeEle
     </template>
   </WorkbenchShell>
   <FlowMove v-if="moving" @close="moving = false" />
+  <FlowRescreen v-if="rescreening" @close="rescreening = false" />
   <FlowExport v-if="exporting" @close="exporting = false" />
 </template>

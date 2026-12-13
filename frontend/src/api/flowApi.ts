@@ -62,6 +62,8 @@ function image(path: string): Promise<Blob> {
 const media = (id: string) => `/media/${encodeURIComponent(id)}`
 export type FlowView = 'e' | 'r'
 export const flowApi = {
+  rescreen: (videos: { mediaId: string; runId: string }[], key: string) =>
+    request<{ queued: string[]; skipped: Record<string, string> }>('/rescreen', 'POST', { videos }, key),
   list: () => request<{ items: FlowItem[] }>('/media'),
   add: (mediaIds: string[], sample: string) => request<{ added: string[]; queued: string[] }>('/media', 'PUT', { mediaIds, sample }),
   remove: (mediaIds: string[]) => request<{ removed: string[] }>('/media/remove', 'POST', { mediaIds }),

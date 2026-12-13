@@ -1,9 +1,21 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
+import {canRescreen} from '../../work/annotation-validation/flow/flowLogic.js'
 import {byFolder,cellPosition,donePart,firstOpenPage,fitGrid,missLines,nextCard,nextDifference,nextTodo,stateText,stepFrame,toggleDropped} from '../../work/annotation-validation/flow/flowLogic.js'
 
 const progress=(over={})=>({runId:'r',targets:100,pages:5,pagesDone:0,second:null,secondDone:0,yes:0,unsure:0,scanNeeded:false,scanDone:false,state:'wall',lastActorId:null,lastActivityAt:null,...over})
 const item=(state,over={},task=null)=>({mediaId:'m',videoName:'v',folderPath:'',sample:'',frameCount:60,fps:20,width:4096,height:3000,sizeBytes:1,task,state,progress:['new','finding','failed'].includes(state)?null:progress({state,...over})})
+
+test('batch rescreen offers untouched videos and retries but protects saved work',()=>{
+  assert.equal(canRescreen(item('wall')),true)
+  assert.equal(canRescreen(item('scan',{detector:'failed'})),true)
+  for(const value of [item('new'),item('finding'),item('wall',{scanDone:true}),item('wall',{pagesDone:1}),
+    item('cards',{secondDone:1}),item('wall',{rescreenThreshold:.5}),{...item('wall'),imported:true},
+    {...item('wall'),recheck:{state:'open'}}]) assert.equal(canRescreen(value),false)
+  const failed=item('wall',{}, {rescreen:true,status:'failed'})
+  assert.equal(canRescreen(failed),true)
+  assert.match(stateText(failed).text,/重筛失败/)
+})
 
 test('the list says what each video needs next',()=>{
   assert.equal(stateText(item('new')).text,'还没找目标')
