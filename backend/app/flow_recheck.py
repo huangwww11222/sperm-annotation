@@ -122,10 +122,12 @@ def start(media_id: str, actor: int) -> dict:
             number = c.execute('SELECT COUNT(*) FROM flow_rechecks WHERE media_id=? AND run_id=?', (media_id, run['run_id'])).fetchone()[0] + 1
             recheck_id = f"{run['run_id']}~{number}"
             plants = json.loads(run['plants_json'])
-            order = [key for key in json.loads(run['order_json']) if key not in plants]
+            record = store.record_of(media_id, run['run_id'])
+            visible = store.visible_keys(record, {})
+            order = [key for key in json.loads(run['order_json']) if key not in plants and key in visible]
             random.Random(media_id + recheck_id).shuffle(order)
             c.execute('INSERT INTO flow_runs(media_id,run_id,target_count,order_json,plants_json,scan_needed,second_json,info_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)',
-                      (media_id, recheck_id, run['target_count'], packed(order), '{}', 0, None if order else '[]', run['info_json'], now()))
+                      (media_id, recheck_id, len(order), packed(order), '{}', 0, None if order else packed(store.second_list(record, set(), {})), run['info_json'], now()))
             c.execute('INSERT INTO flow_rechecks(media_id,recheck_id,run_id,state,started_by,started_at) VALUES (?,?,?,?,?,?)',
                       (media_id, recheck_id, run['run_id'], 'open', actor, now()))
             log.info('flow.recheck_started media=%s recheck=%s actor=%s', media_id, recheck_id, actor)

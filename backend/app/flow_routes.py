@@ -249,8 +249,27 @@ def _enqueue(media_id, actor, request_key, *, only_new=False, expected_run=None,
 
 @router.post('/rescreen', status_code=202)
 def rescreen(body: Rescreen, user: User, key: Key):
+    return queue_batch(body, user['uid'], key)
+
+
+def resume_batch(database_dir: Path):
+    """Consume an explicit administrator handoff once, on the normal single worker."""
+    manifest = database_dir / 'flow-resume.json'
+    if not manifest.is_file() or manifest.is_symlink():
+        return
+    try:
+        batch = Rescreen.model_validate_json(manifest.read_bytes())
+        key = uuid.uuid4().hex
+        manifest.rename(database_dir / f'flow-resume-{key}.accepted.json')
+        result = queue_batch(batch, 0, key)
+        for mid, reason in result['skipped'].items():
+            log.info('flow.resume_skipped media=%s reason=%s', mid, reason)
+    except Exception:
+        log.exception('flow.resume_failed')
+
+
+def queue_batch(body: Rescreen, actor: int, key: str):
     from . import main
-    actor = user['uid']
     videos = {entry.mediaId: entry.runId for entry in body.videos}
     with _queue_lock, closing(connect()) as c:
         with main.TASK_LOCK:

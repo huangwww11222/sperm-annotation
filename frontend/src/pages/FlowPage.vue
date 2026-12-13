@@ -85,7 +85,7 @@ async function saveBody(item: BodyCropItem, box: PixelBox | null) {
 
 const ask = computed(() => mode.value === 'recheck' && step.value === 'done' ? ['对比两次', detail.value?.differences ? '两次不一致的，定一个' : ''] : ({
   scan: ['点出像精子的头', '这一帧先不给候选，用来量漏标'],
-  wall: ['点出像精子的', '白头、透明头也算，拿不准也点上'],
+  wall: ['点出像精子的', '仅显示最高置信度 ≥ 0.5 的目标，拿不准也点上'],
   cards: ['是精子吗？', '看得到尾巴才算；看不清有没有尾巴，选看不清'],
   done: ['这一段判完了', ''],
 } as Record<FlowStep, string[]>)[step.value])
@@ -100,7 +100,7 @@ const steps = computed(() => {
   const out: { key: FlowStep; name: string; done: boolean; open: boolean }[] = []
   if (p.scanNeeded) out.push({ key: 'scan', name: '查漏', done: p.scanDone, open: !fixed })
   const wallOpen = !p.scanNeeded || p.scanDone
-  out.push({ key: 'wall', name: '挑', done: p.pagesDone >= p.pages, open: wallOpen && !fixed })
+  out.push({ key: 'wall', name: '挑', done: p.pagesDone >= p.pages, open: wallOpen && p.pages > 0 && !fixed })
   out.push({ key: 'cards', name: '判', done: p.state === 'done', open: wallOpen && p.second !== null && !fixed })
   if (recheck) out.push({ key: 'done', name: '对比', done: recheck.state === 'done', open: p.state === 'done' })
   return out

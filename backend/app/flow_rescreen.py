@@ -22,7 +22,7 @@ def check(c, media_id, expected_run):
         if c.execute(f'SELECT 1 FROM {table} WHERE media_id=? LIMIT 1', (media_id,)).fetchone():
             raise ReviewError('FLOW_HAS_ANSWERS', '已有复查或全身框，已跳过')
     info = json.loads(run['info_json'])
-    if info.get('rescreenThreshold') == flow_targets.CANDIDATE_MIN_SCORE:
+    if info.get('wallThreshold') == flow_targets.CANDIDATE_MIN_SCORE:
         raise ReviewError('FLOW_ALREADY_SCREENED', '已按 0.5 重筛')
     return info
 
@@ -60,23 +60,30 @@ def run(task_id, media_id, expected_run, directory, video, info, sha256, report)
         check(c, media_id, expected_run)
     recover(directory)
     stage = directory / STAGING
-    stage.mkdir()
-    (stage / 'task').write_text(task_id)
+    record = flow_targets.read_record(directory)
+    cached = bool(record and record.get('runId') == expected_run and record.get('sha256') == sha256
+                  and record.get('detector') == 'ok' and record.get('frameCount') == info['frameCount']
+                  and isinstance(record.get('targets'), list)
+                  and all(type(t.get('score')) in (int, float) and 0 <= t['score'] <= 1 for t in record['targets']))
     try:
-        record = flow_targets.find(stage, video, info, sha256, detect_candidates, progress=report)
-        if record.get('detector') != 'ok':
-            raise ReviewError('FLOW_DETECTOR_FAILED', '检测器不可用，已保留原候选，请重试')
+        if not cached:
+            stage.mkdir()
+            (stage / 'task').write_text(task_id)
+            record = flow_targets.find(stage, video, info, sha256, detect_candidates, progress=report)
+            if record.get('detector') != 'ok':
+                raise ReviewError('FLOW_DETECTOR_FAILED', '检测器不可用，已保留原候选，请重试')
         with closing(connect()) as c, c:
             c.execute('BEGIN IMMEDIATE')
             check(c, media_id, expected_run)
-            store.publish_in_transaction(c, media_id, record)
+            store.publish_in_transaction(c, media_id, record, rescreen=True)
             _, new_run = store._run(c, media_id, record['runId'])
             meta = json.loads(new_run['info_json'])
-            meta.update(detector='ok', rescreenThreshold=flow_targets.CANDIDATE_MIN_SCORE, rescreenId=task_id)
+            meta.update(wallThreshold=flow_targets.CANDIDATE_MIN_SCORE, rescreenId=task_id, reusedScores=cached)
             c.execute('UPDATE flow_runs SET info_json=? WHERE media_id=? AND run_id=?',
                       (packed(meta), media_id, record['runId']))
-            os.replace(directory / flow_targets.DIRECTORY, stage / 'previous')
-            os.replace(stage / flow_targets.DIRECTORY, directory / flow_targets.DIRECTORY)
+            if not cached:
+                os.replace(directory / flow_targets.DIRECTORY, stage / 'previous')
+                os.replace(stage / flow_targets.DIRECTORY, directory / flow_targets.DIRECTORY)
         with store._records_lock:
             store._records.pop((media_id, expected_run), None)
             store._records.pop((media_id, record['runId']), None)

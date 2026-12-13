@@ -146,27 +146,53 @@ def publish_run(media_id: str, record: dict) -> None:
         publish_in_transaction(c, media_id, record)
 
 
-def publish_in_transaction(c, media_id: str, record: dict) -> None:
-    run_id, keys = record['runId'], [item['id'] for item in record['targets']]
-    seed = int(hashlib.sha256((media_id + run_id).encode()).hexdigest()[:12], 16)
-    rng = random.Random(seed)
+def rated(item):
+    score = item.get('score')
+    return type(score) in (float, int) and flow_targets.CANDIDATE_MIN_SCORE <= score <= 1
+
+
+def _source_item(source):
+    mid, run, target = source
+    try:
+        return next((t for t in record_of(mid, run)['targets'] if t['id'] == target), None)
+    except ReviewError:
+        return None
+
+
+def visible_keys(record, plants):
+    keys = {item['id'] for item in record['targets'] if rated(item)}
+    for key, source in plants.items():
+        item = _source_item(source)
+        if item and rated(item):
+            keys.add(key)
+    return keys
+
+
+def publish_in_transaction(c, media_id: str, record: dict, *, rescreen=False) -> None:
+    run_id = record['runId']
     old = c.execute('SELECT 1 FROM flow_runs WHERE media_id=? AND run_id=?', (media_id, run_id)).fetchone()
-    if not old:
+    if not old or rescreen or not _answered(c, media_id):
+        keys = [item['id'] for item in record['targets'] if rated(item)]
+        seed = int(hashlib.sha256((media_id + run_id).encode()).hexdigest()[:12], 16)
+        rng = random.Random(seed)
         plants = {}
         pool = _pool(c, media_id) if keys else []
         if len(pool) >= PLANT_POOL:
-            number = len(keys)
+            number = max((int(item['id'][1:]) for item in record['targets']), default=0)
             for source in rng.sample(pool, min(PLANTS, max(1, len(keys) // PAGE))):
-                number += 1
-                plants[f'T{number:04d}'] = list(source)
+                item = _source_item(source)
+                if item and rated(item):
+                    number += 1
+                    plants[f'T{number:04d}'] = list(source)
         order = keys + list(plants)
         rng.shuffle(order)
         info = {name: record.get(name) for name in ('lostFrames', 'detector', 'unsteady', 'slow', 'scanFrame', 'frameCount', 'width', 'height')}
-        c.execute('INSERT INTO flow_runs(media_id,run_id,target_count,order_json,plants_json,scan_needed,second_json,info_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)',
+        second = None if order else packed(second_list(record, set(), {}))
+        c.execute('INSERT INTO flow_runs(media_id,run_id,target_count,order_json,plants_json,scan_needed,second_json,info_json,created_at) VALUES (?,?,?,?,?,?,?,?,?) '
+                  'ON CONFLICT(media_id,run_id) DO UPDATE SET target_count=excluded.target_count, order_json=excluded.order_json, '
+                  'plants_json=excluded.plants_json, second_json=excluded.second_json, info_json=excluded.info_json',
                   (media_id, run_id, len(keys), packed(order), packed(plants), int(seed % SCAN_EVERY == 0 and record['frameCount'] >= 5),
-                   None, packed(info), now()))
-        if not order:
-            c.execute('UPDATE flow_runs SET second_json=? WHERE media_id=? AND run_id=?', ('[]', media_id, run_id))
+                   second, packed(info), now()))
     c.execute('UPDATE flow_media SET run_id=? WHERE media_id=?', (run_id, media_id))
 
 
@@ -264,7 +290,15 @@ def second_list(record: dict, picked: set[str], plants: dict) -> list[str]:
 def _refresh_second(c, media_id: str, run, record: dict) -> None:
     order, plants = json.loads(run['order_json']), json.loads(run['plants_json'])
     done = c.execute('SELECT COUNT(*) FROM flow_pages WHERE media_id=? AND run_id=?', (media_id, run['run_id'])).fetchone()[0]
-    value = packed(second_list(record, _picked(c, media_id, run['run_id']), plants)) if done >= len(pages_of(order)) else None
+    # Earlier policies could admit a low score directly to cards without a wall pick.
+    # A wall edit must not retire an existing verdict for an invisible target.
+    keep = _picked(c, media_id, run['run_id'])
+    if run['second_json']:
+        active = set(json.loads(run['second_json']))
+        keep.update(row[0] for row in c.execute(
+            'SELECT target_key FROM flow_answers WHERE media_id=? AND run_id=?', (media_id, run['run_id']))
+                    if row[0] in active)
+    value = packed(second_list(record, keep, plants)) if done >= len(pages_of(order)) else None
     c.execute('UPDATE flow_runs SET second_json=? WHERE media_id=? AND run_id=?', (value, media_id, run['run_id']))
 
 
@@ -280,10 +314,13 @@ def _progress(c, media_id: str, run) -> dict:
     run_id, order = run['run_id'], json.loads(run['order_json'])
     second = json.loads(run['second_json']) if run['second_json'] is not None else None
     pages = len(pages_of(order))
+    meta = json.loads(run['info_json'])
     pages_done = c.execute('SELECT COUNT(*) FROM flow_pages WHERE media_id=? AND run_id=?', (media_id, run_id)).fetchone()[0]
     answers = {row['target_key']: row['answer'] for row in c.execute('SELECT target_key,answer FROM flow_answers WHERE media_id=? AND run_id=?', (media_id, run_id))}
     live = {key: answers[key] for key in (second or []) if key in answers}
     scan_done = c.execute('SELECT 1 FROM flow_scans WHERE media_id=? AND run_id=?', (media_id, run_id)).fetchone() is not None
+    unavailable = (meta.get('detector') in ('none', 'failed') and not (pages_done or answers or scan_done)
+                   and '~' not in run_id)
     last = c.execute("""SELECT actor_id,updated_at FROM (
         SELECT actor_id,updated_at FROM flow_pages WHERE media_id=? AND run_id=? UNION ALL
         SELECT actor_id,updated_at FROM flow_answers WHERE media_id=? AND run_id=? UNION ALL
@@ -292,9 +329,10 @@ def _progress(c, media_id: str, run) -> dict:
         'runId': run_id, 'targets': run['target_count'], 'pages': pages, 'pagesDone': pages_done,
         'second': len(second) if second is not None else None, 'secondDone': len(live),
         'yes': sum(v == 'yes' for v in live.values()), 'unsure': sum(v == 'unsure' for v in live.values()),
-        'scanNeeded': bool(run['scan_needed']), 'scanDone': scan_done, **{k: v for k, v in json.loads(run['info_json']).items() if k in ('lostFrames', 'detector', 'unsteady', 'slow', 'rescreenThreshold')},
+        'scanNeeded': bool(run['scan_needed']), 'scanDone': scan_done, **{k: v for k, v in meta.items() if k in ('lostFrames', 'detector', 'unsteady', 'slow')},
+        'rescreenThreshold': meta.get('wallThreshold'),
         'lastActorId': last['actor_id'] if last else None, 'lastActivityAt': last['updated_at'] if last else None,
-        'state': _state(pages, pages_done, second, len(live), bool(run['scan_needed']), scan_done),
+        'state': 'failed' if unavailable else _state(pages, pages_done, second, len(live), bool(run['scan_needed']), scan_done),
     }
 
 
@@ -337,6 +375,9 @@ def detail(media_id: str, run_id: str | None = None) -> dict:
     from . import flow_recheck
     with closing(connect()) as c:
         media, run = _run(c, media_id, run_id)
+        progress = _progress(c, media_id, run)
+        if progress['state'] == 'failed':
+            raise ReviewError('FLOW_NOT_READY', '缺少有效检测分数，请先重筛')
         record = record_of(media_id, run['run_id'])
         plants = json.loads(run['plants_json'])
         by_id = {item['id']: item for item in record['targets']}
@@ -344,12 +385,10 @@ def detail(media_id: str, run_id: str | None = None) -> dict:
         def tile(key):
             item = by_id.get(key)
             return {'key': key, 'n': len(item['shown']), 'best': item['best'], 'frames': item['shown']} if item and key not in plants else _tile(record, plants, key)
-        try:
-            pages = [[tile(key) for key in page] for page in pages_of(json.loads(run['order_json']))]
-        except ReviewError:
-            # A video that lent a known sperm was deleted or searched again: drop the planted ones, keep judging.
-            pages = [[tile(key) for key in page if key not in plants] for page in pages_of(json.loads(run['order_json']))]
-        picks = {str(row['page']): {'picked': json.loads(row['picked_json']), 'revision': row['revision']}
+        # Old pages retain their physical indices and revisions. Hidden picks stay in SQLite.
+        visible = visible_keys(record, plants)
+        pages = [[tile(key) for key in page if key in visible] for page in pages_of(json.loads(run['order_json']))]
+        picks = {str(row['page']): {'picked': [key for key in json.loads(row['picked_json']) if key in visible], 'revision': row['revision']}
                  for row in c.execute('SELECT * FROM flow_pages WHERE media_id=? AND run_id=?', (media_id, run['run_id']))}
         second = json.loads(run['second_json']) if run['second_json'] is not None else None
         answers = {row['target_key']: {'answer': row['answer'], 'dropped': json.loads(row['dropped_json']), 'revision': row['revision']}
@@ -357,7 +396,7 @@ def detail(media_id: str, run_id: str | None = None) -> dict:
         scan = c.execute('SELECT * FROM flow_scans WHERE media_id=? AND run_id=?', (media_id, run['run_id'])).fetchone()
         return {
             'recheck': flow_recheck.summary(c, media_id, run['run_id']) if run_id is None else None, 'imported': media['imported_json'] is not None,
-            'mediaId': media_id, 'sample': media['sample'], 'cell': record['cell'], 'progress': _progress(c, media_id, run),
+            'mediaId': media_id, 'sample': media['sample'], 'cell': record['cell'], 'progress': progress,
             'pages': pages, 'picks': picks, 'second': [tile(key) for key in second] if second is not None else None,
             'answers': {key: value for key, value in answers.items() if second is not None and key in second},
             'scan': {'frame': record['scanFrame'], 'width': record['width'], 'height': record['height'],
@@ -401,8 +440,14 @@ def save_page(media_id: str, run_id: str, page: int, picked: list[str], ms: int,
         if not 0 <= page < len(pages) or not set(picked) <= set(pages[page]) or len(picked) != len(set(picked)):
             raise ReviewError('INVALID_FLOW_PAGE', '这一页和服务器上的不一致，请刷新页面', 422)
         _writable(c, media_id, run)
-        picked = [key for key in pages[page] if key in set(picked)]
+        record = record_of(media_id, run_id)
+        visible = visible_keys(record, json.loads(run['plants_json']))
+        if not set(picked) <= visible:
+            raise ReviewError('INVALID_FLOW_PAGE', '候选已变化，请刷新页面', 422)
         row = c.execute('SELECT * FROM flow_pages WHERE media_id=? AND run_id=? AND page=?', (media_id, run_id, page)).fetchone()
+        hidden = set(json.loads(row['picked_json'])) - visible if row else set()
+        keep = hidden.union(picked)
+        picked = [key for key in pages[page] if key in keep]
         if row and json.loads(row['picked_json']) == picked:
             pass  # The same answer again, for instance a retry after a lost reply.
         elif (row['revision'] if row else 0) != revision:
@@ -414,7 +459,7 @@ def save_page(media_id: str, run_id: str, page: int, picked: list[str], ms: int,
         _refresh_second(c, media_id, run, record_of(media_id, run_id))
         run = c.execute('SELECT * FROM flow_runs WHERE media_id=? AND run_id=?', (media_id, run_id)).fetchone()
         row = c.execute('SELECT * FROM flow_pages WHERE media_id=? AND run_id=? AND page=?', (media_id, run_id, page)).fetchone()
-        result = {'page': page, 'picked': json.loads(row['picked_json']), 'revision': row['revision'], 'progress': _progress(c, media_id, run)}
+        result = {'page': page, 'picked': [key for key in picked if key in visible], 'revision': row['revision'], 'progress': _progress(c, media_id, run)}
     log.info('flow.page_saved media=%s run=%s page=%s picked=%s actor=%s', media_id, run_id, page, len(picked), actor)
     return result
 

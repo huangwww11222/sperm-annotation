@@ -47,7 +47,7 @@ def upload(client, tmp_path, shade, name=None):
     return response.json()['mediaId']
 
 
-def target(number, first=2, count=6, score=0., head='dark', x=50., step=30.):
+def target(number, first=2, count=6, score=.8, head='dark', x=50., step=30.):
     frames = [[first + i, x + step * i, 100. + number, 40., 32.] for i in range(count)]
     return {'id': f'T{number:04d}', 'first': first, 'last': first + count - 1, 'frames': frames, 'shown': [row[0] for row in frames],
             'best': 0, 'score': score, 'energy': 12., 'head': head}
@@ -162,7 +162,7 @@ def test_judging_is_blind(client, tmp_path, monkeypatch):
     for word in ('score', 'head', 'energy', 'plant', 'pale', 'bbox'):
         assert word not in text
     detail = json.loads(text)
-    assert [len(p) for p in detail['pages']] == [24, 5]
+    assert [len(p) for p in detail['pages']] == [15]
     assert set(detail['pages'][0][0]) == {'key', 'n', 'best', 'frames'}
     keys = [tile['key'] for p in detail['pages'] for tile in p]
     assert keys != sorted(keys)  # Shuffled ...
@@ -187,24 +187,24 @@ def test_wall_pages_survive_retries_and_refuse_stale_edits(client, tmp_path, mon
 def test_the_second_pass_holds_picks_detector_hits_and_pale_heads(client, tmp_path, monkeypatch):
     no_scan(monkeypatch)
     media_id = upload(client, tmp_path, 10)
-    add(client, monkeypatch, media_id, [target(1), target(2, score=.5), target(3, head='pale'),
-                                      target(4, score=.49), target(5, head='clear'), target(6)])
+    add(client, monkeypatch, media_id, [target(1), target(2, score=.5), target(3, score=0, head='pale'),
+                                      target(4, score=.49), target(5, score=0, head='clear'), target(6, score=0)])
     assert get(client, media_id)['second'] is None
     page(client, media_id, 0, ['T0001'])
     assert {t['key'] for t in get(client, media_id)['second']} == {'T0001', 'T0002', 'T0003'}
-    # Changing the wall afterwards changes the second pass; answers of targets that left it no longer count.
+    # Removing a pick cannot remove an independently qualifying answer.
     answer(client, media_id, 'T0001', 'yes')
-    page(client, media_id, 0, ['T0006'], revision=1)
+    assert page(client, media_id, 0, [], revision=1).is_success
     detail = get(client, media_id)
-    assert {t['key'] for t in detail['second']} == {'T0006', 'T0002', 'T0003'}
-    assert detail['answers'] == {} and detail['progress']['yes'] == 0
-    assert answer(client, media_id, 'T0001', 'no').json()['code'] == 'FLOW_NOT_IN_SECOND'
+    assert {t['key'] for t in detail['second']} == {'T0001', 'T0002', 'T0003'}
+    assert detail['progress']['yes'] == 1
+    assert answer(client, media_id, 'T0006', 'no').json()['code'] == 'FLOW_NOT_IN_SECOND'
 
 
 def test_answers_keep_clicked_off_frames_and_at_least_one_frame(client, tmp_path, monkeypatch):
     no_scan(monkeypatch)
     media_id = upload(client, tmp_path, 10)
-    add(client, monkeypatch, media_id, [target(1, count=3), target(2)])
+    add(client, monkeypatch, media_id, [target(1, count=3), target(2, score=.3)])
     page(client, media_id, 0, ['T0001'])
     assert answer(client, media_id, 'T0001', 'yes', [2, 3, 4]).status_code == 422
     assert answer(client, media_id, 'T0001', 'yes', [9]).status_code == 422
@@ -232,7 +232,7 @@ def test_finding_again_keeps_answers_of_the_same_targets_and_starts_clean_for_ne
     assert item['state'] == 'wall' and item['progress']['runId'] != old_run and item['progress']['yes'] == 0
     assert answer(client, media_id, 'T0001', 'no', run=old_run).json()['code'] == 'FLOW_RUN_CHANGED'
     with connect() as c:
-        assert c.execute('SELECT COUNT(*) FROM flow_answers WHERE run_id=?', (old_run,)).fetchone()[0] == 1
+        assert c.execute('SELECT COUNT(*) FROM flow_answers WHERE run_id=?', (old_run,)).fetchone()[0] == 2
     assert client.post('/api/flow/media/remove', json={'mediaIds': [media_id]}).json()['code'] == 'FLOW_HAS_ANSWERS'
 
 
@@ -274,7 +274,7 @@ def test_known_sperm_are_mixed_in_unnoticed_and_measure_what_people_overlook(cli
     strip = client.get(f'/api/flow/media/{media_id}/strips/{planted[0]}', params={'run': run})
     assert strip.text.startswith(lender + '/') and 'immutable' in strip.headers['cache-control']
     done = judge(client, media_id, [planted[0], 'T0001'], {'T0001': 'yes'})
-    assert done['progress']['state'] == 'done' and [t['key'] for t in done['second']] == ['T0001']  # Planted ones are not judged again.
+    assert done['progress']['state'] == 'done' and {t['key'] for t in done['second']} == own  # Planted ones are not judged again.
     misses = client.get('/api/flow/misses').json()
     assert (misses['planted'], misses['plantedMissed']) == (2, 1)
     # The lender is deleted: the wall goes on without the borrowed tiles.
@@ -456,9 +456,20 @@ def test_real_search_end_to_end(client, tmp_path, monkeypatch):
     from .test_flow_targets import crowd, picture, write_video
     from app import head_click
     no_scan(monkeypatch)
-    monkeypatch.setattr(head_click, 'detect_batch', lambda images, conf=None, caller='prelabel': [[] for _ in images])
+    # Follow one known synthetic target; other tracks cannot pass the wall by motion alone.
+    frame = 0
+    def detect(images, conf=None, caller='prelabel'):
+        nonlocal frame
+        out = []
+        for image in images:
+            scale = image.shape[1] / 1024
+            x = 80 + 70 * frame
+            out.append([[(x - 6) * scale, 194 * scale, (x + 6) * scale, 206 * scale, .7]])
+            frame += 1
+        return out
+    monkeypatch.setattr(head_click, 'detect_batch', detect)
     path = tmp_path / 'real.avi'
-    write_video(path, picture(crowd(70, 18) + [(-30.0, 300.0, 85.0, 'pale', 7)], 12))
+    write_video(path, picture(crowd(70, 18, clear=200) + [(80., 200., 70., 'dark', 7), (-30.0, 300.0, 85.0, 'pale', 7)], 12))
     media_id = client.post('/api/track/upload', files={'file': ('real.avi', path.read_bytes(), 'video/x-msvideo')}).json()['mediaId']
     assert client.put('/api/flow/media', json={'mediaIds': [media_id]}).json()['queued'] == [media_id]
     for _ in range(600):
@@ -721,6 +732,39 @@ def test_rescreen_includes_half_and_rejects_lower_detector_scores(monkeypatch):
     assert flow_rescreen.detect_candidates([None]) == [boxes[1:]]
 
 
+def test_strict_wall_reuses_scores_and_keeps_pale_second_pass(client, tmp_path, monkeypatch):
+    no_scan(monkeypatch)
+    mid = upload(client, tmp_path, 79)
+    add(client, monkeypatch, mid, [target(1, score=.4999, head='pale'), target(2, score=.5), target(3, score=0)])
+    before = get(client, mid)
+    assert [[t['key'] for t in p] for p in before['pages']] == [['T0002']]
+    assert page(client, mid, 0, ['T0001']).status_code == 422
+    monkeypatch.setattr(ft, 'find', lambda *a, **kw: pytest.fail('cached scores must not invoke inference'))
+    run = before['progress']['runId']
+    assert rescreen(client, [{'mediaId': mid, 'runId': run}]).json()['queued'] == [mid]
+    assert wait(client, mid)['progress']['rescreenThreshold'] == .5
+    assert get(client, mid)['progress']['runId'] == run
+    assert page(client, mid, 0, []).is_success
+    assert {t['key'] for t in get(client, mid)['second']} == {'T0001', 'T0002'}
+
+
+def test_strict_wall_legacy_hidden_picks_survive_edit(client, tmp_path, monkeypatch):
+    no_scan(monkeypatch)
+    mid = upload(client, tmp_path, 80)
+    add(client, monkeypatch, mid, [target(1, score=.2), target(2, score=.5), target(3, score=.39)])
+    run = get(client, mid)['progress']['runId']
+    with connect() as c:
+        c.execute('UPDATE flow_runs SET order_json=? WHERE media_id=?', (json.dumps(['T0001','T0002']), mid))
+        c.execute('INSERT INTO flow_pages VALUES (?,?,?,?,?,?,?,?)', (mid, run, 0, '["T0001"]', 1, 10, 1, 'old'))
+        c.execute('UPDATE flow_runs SET second_json=? WHERE media_id=?', ('["T0001","T0002","T0003"]', mid))
+    assert answer(client, mid, 'T0003', 'yes').is_success
+    assert [t['key'] for t in get(client, mid)['pages'][0]] == ['T0002']
+    assert page(client, mid, 0, ['T0002'], revision=1).is_success
+    assert get(client, mid)['answers']['T0003']['answer'] == 'yes'
+    with connect() as c:
+        assert store._picked(c, mid, run) == {'T0001','T0002'}
+
+
 def rescreen(client, entries, key='reprocess'):
     return client.post('/api/flow/rescreen', json={'videos': entries},
                        headers={**HEADERS, 'Idempotency-Key': key})
@@ -732,8 +776,8 @@ def test_rescreen_only_untouched_videos(client, tmp_path, monkeypatch):
     for mid in ids:
         add(client, monkeypatch, mid, [target(1, score=.35), target(2, score=.5)])
     fresh, picked, answered, scanned = ids
-    page(client, picked, 0, ['T0001'])
-    judge(client, answered, ['T0001'], {'T0001': 'yes'})
+    page(client, picked, 0, ['T0002'])
+    judge(client, answered, ['T0002'], {'T0002': 'yes'})
     run = get(client, scanned)['progress']['runId']
     assert client.put(f'/api/flow/media/{scanned}/scan', json={'runId': run, 'points': [], 'ms': 20}).is_success
     before = {mid: get(client, mid) for mid in ids}
@@ -756,6 +800,8 @@ def test_rescreen_failure_and_concurrent_pick_keep_old_run(client, tmp_path, mon
     no_scan(monkeypatch)
     mid = upload(client, tmp_path, 87)
     add(client, monkeypatch, mid, [target(1)])
+    path = main.media_dir(mid) / 'flow' / 'targets.json'
+    path.write_text(json.dumps({**json.loads(path.read_text()), 'detector': 'failed'}))
     before = get(client, mid)
     run = before['progress']['runId']
     entries = [{'mediaId': mid, 'runId': run}]
@@ -792,3 +838,33 @@ def test_rescreen_interrupted_swap_restores_published_files(client, tmp_path, mo
     flow_rescreen.recover(directory)
     assert ft.read_record(directory)['runId'] == get(client, mid)['progress']['runId']
     assert not stage.exists()
+
+
+def test_resume_only_explicit_batch_once(client, tmp_path, monkeypatch):
+    from app.flow_routes import resume_batch
+    no_scan(monkeypatch)
+    mid = upload(client, tmp_path, 81)
+    add(client, monkeypatch, mid, [target(1, score=.3)])
+    run = get(client, mid)['progress']['runId']
+    manifest = tmp_path / 'flow-resume.json'
+    manifest.write_text(json.dumps({'videos': [{'mediaId': mid, 'runId': run}]}))
+    resume_batch(tmp_path)
+    assert not manifest.exists()
+    assert wait(client, mid)['progress']['rescreenThreshold'] == .5
+    assert get(client, mid)['pages'] == []
+    assert get(client, mid)['progress']['state'] == 'done'
+    count = len(main.TASKS)
+    resume_batch(tmp_path)
+    assert len(main.TASKS) == count
+
+
+def test_failed_detector_is_not_an_empty_finished_wall(client, tmp_path, monkeypatch):
+    no_scan(monkeypatch)
+    mid = upload(client, tmp_path, 83)
+    def broken(*args, **kwargs):
+        return {**fake_find([target(1, score=0)])(*args, **kwargs), 'detector': 'failed'}
+    monkeypatch.setattr(ft, 'find', broken)
+    client.put('/api/flow/media', json={'mediaIds': [mid]})
+    assert wait(client, mid)['state'] == 'failed'
+    assert client.get('/api/flow/media/' + mid).json()['code'] == 'FLOW_NOT_READY'
+    assert export(client, [mid])['code'] == 'FLOW_NOT_DONE'

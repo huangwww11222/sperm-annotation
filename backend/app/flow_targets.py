@@ -39,7 +39,7 @@ ENERGY_MIN = 5.0             # Candidate threshold, in units of background noise
 SIZE_MIN = 40                # Working pixels that differ clearly; all blind-marked sperm were >= 42.
 SIZE_FAINT = 30              # Between these two a target is not shown and becomes "ignore" on export.
 SHORT_ENERGY = 8.0           # A one- or two-frame piece must stand out this much to be shown.
-CANDIDATE_MIN_SCORE = 0.5    # Detector-only promotion into the short list or the second pass.
+CANDIDATE_MIN_SCORE = 0.5    # Minimum track score for the wall and model-only promotion.
 PALE_ENERGY = 8.0
 MIN_LENGTH = 3
 MAX_LOST = 4                 # Largest interval considered, in normal frame times.
@@ -572,7 +572,7 @@ def find(directory: Path, video: Path, info: dict[str, Any], sha256: str,
             'id': f'T{number + 1:04d}', 'first': keys[0], 'last': keys[-1],
             'frames': [[f, *(round(frames[f][track[f]][key] * unit, 2) for key in ('x', 'y', 'w', 'h'))] for f in keys],
             'shown': shown, 'best': max(range(len(shown)), key=lambda i: rank(shown[i])),
-            'score': round(max(frames[f][track[f]]['score'] for f in keys), 4),
+            'score': float(max(frames[f][track[f]]['score'] for f in keys)),
             'energy': round(float(np.median([frames[f][track[f]]['e'] for f in keys])), 2),
             'head': head_kind([frames[f][track[f]]['head'] for f in keys], float(np.median([frames[f][track[f]]['e'] for f in keys]))),
         })

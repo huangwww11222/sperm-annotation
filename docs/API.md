@@ -34,7 +34,7 @@
 | `GET/PUT /api/flow/media` | 列表；`{mediaIds,sample}` 移入并自动找目标，有湿片标注整体拒绝 409 `FLOW_HAS_WET_WORK` |
 | `POST /api/flow/media/remove` | 移回湿片，已有判定 409 `FLOW_HAS_ANSWERS` |
 | `POST /api/flow/media/{id}/find` | 重新找目标；已有判定须 `force:true` |
-| `POST /api/flow/rescreen` | 携带审查契约和幂等键，提交 `{videos:[{mediaId,runId}]}`，每批最多 500 段。202 返回 `queued` 视频 ID 和 `skipped` 原因映射。在列表查看任务，成功后 `progress.rescreenThreshold` 为 0.5。 |
+| `POST /api/flow/rescreen` | 携带审查契约和幂等键，提交 `{videos:[{mediaId,runId}]}`，每批最多 500 段。202 返回 `queued` 视频 ID 和 `skipped` 原因映射。在列表查看任务，优先复用 targets.json 中的有效分数。严格筛选成功后 `progress.rescreenThreshold` 为 0.5。挑选页仅返回最高分 ≥0.5 的目标，保存时保留隐藏的旧选择。 |
 | `GET /api/flow/media/{id}` | 页、已选、第二遍、答案、查漏；未找好 `FLOW_NOT_READY` |
 | `GET …/strips/{key}`、`…/scan-image` | `run`、`view=e/r`，同一 run 内不变，可长期缓存 |
 | `PUT …/pages/{page}`、`…/answers/{key}` | 带 `runId`、`revision`、`ms`；409 `FLOW_CONFLICT` / `FLOW_RUN_CHANGED` |

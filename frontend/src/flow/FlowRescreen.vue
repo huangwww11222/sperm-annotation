@@ -56,7 +56,7 @@ async function submit() {
           </div>
         </template>
         <template v-else>
-          <p class="review-note">从原视频重新找目标。仅列出未开始查漏、挑选或判定的视频，跳过本机草稿和已重筛视频。检测失败时保留原候选。</p>
+          <p class="review-note">优先使用已有分数，只在没有有效检测结果时重新检测。“挑”只显示最高分 ≥ 0.5 的目标。仅列出未开始查漏、挑选或判定的视频，跳过本机草稿和已重筛视频。检测失败时保留原候选。</p>
           <input v-model="query" :disabled="busy" class="input" placeholder="搜索文件夹或视频名" aria-label="搜索文件夹或视频名" />
           <label class="flow-pick"><input type="checkbox" :disabled="busy || !visible.length" :checked="all" @change="toggleAll" />全选搜索结果（{{ visible.length }} 段）</label>
           <div class="flow-pick-list">

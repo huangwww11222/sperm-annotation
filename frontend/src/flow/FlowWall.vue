@@ -61,7 +61,8 @@ watch(page, leave)
 
 <template>
   <div ref="area" class="flow-main">
-    <div v-if="detail" :key="page" class="flow-wall flow-in" :style="{ '--cols': fit.cols, '--tile': `${fit.size}px` }" data-testid="flow-wall">
+    <p v-if="detail && !tiles.length" class="flow-empty">本页没有达到 0.5 的目标，已有选择已保留。请继续下一步。</p>
+    <div v-else-if="detail" :key="page" class="flow-wall flow-in" :style="{ '--cols': fit.cols, '--tile': `${fit.size}px` }" data-testid="flow-wall">
       <button v-for="(tile, index) in tiles" :key="tile.key" class="flow-tile" :class="{ on: picks.has(tile.key), big: big === tile.key }" :style="big === tile.key ? { transformOrigin: origin } : undefined" :aria-pressed="picks.has(tile.key)" :aria-label="`第 ${index + 1} 个`" data-testid="flow-tile" @click="flow.togglePick(tile.key)" @mouseenter="enter($event, tile.key)" @mouseleave="leave">
         <FlowStrip :media-id="detail.mediaId" :run="detail.progress.runId" :tile="tile" :view="view" :playing="playing || big === tile.key" @ready="ready(tile.key, $event)" />
       </button>

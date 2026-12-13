@@ -376,6 +376,8 @@ docker compose stop
 
 ## 8. 更新、备份与恢复
 
+微流控重筛排队任务在后端重启时会取消。管理员需要恢复指定批次时，在确认新版健康后，向数据库目录单独写入 `flow-resume.json`，格式与 `POST /api/flow/rescreen` 请求体相同，最多 500 段。只使用暂停批次内已核实的媒体 ID 和对应轮次。后端下次启动将清单改名为带随机编号的 `.accepted.json`，按系统任务排队，仍检查人工操作、版本和重复重筛。检查 review.log 的 flow.rescreen_batch 与 flow.resume_skipped，已接收不代表已完成。常规更新不创建此文件。
+
 ### 已有 Git + Compose 部署的快速更新脚本
 
 `scripts/update_server.py` 用于 Linux 上已有的 main 分支源码部署，默认目录 `/data2/huangyongyang/sperm-annotation`。可将这个单文件另存为服务器上的 `update_3090.py`；它依赖**原项目中已有**的 `scripts/offline_update.py`，无需 pip 安装。Python 3.10+、Git、Docker Compose 和可读写实际数据目录的权限需已具备；它不用于首次安装，也不接管 `.offline` 管理的部署。

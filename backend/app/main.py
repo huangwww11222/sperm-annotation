@@ -133,6 +133,8 @@ def startup() -> None:
         flow_rescreen.recover(directory)
         annotation_state.recover_pause_publication(directory)
     DATASET_EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    from .flow_routes import resume_batch
+    resume_batch(Path(DB_FILE).parent)
     print("=" * 70)
     print("✅ FastAPI backend started")
     print(f"   URL        : http://{HOST}:{PORT}")
