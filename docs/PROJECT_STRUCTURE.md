@@ -34,7 +34,7 @@ Vue 3 + TypeScript + Vite；FastAPI + SQLite；SAM3 在后端按需加载。前�
 | 审查 | `pages/AnnotatePage.vue`（`mode="review"`，卡片/画面两种视图）、`components/TargetReviewCard.vue`（目标卡片：同一个吗/是精子吗、裁图与循环播放）、`components/AnnotationReviewPanel.vue`（进度环、计数、目标清单、通过）、`annotation/targetQueue.ts`（卡片顺序与复判）、`stores/annotationReview.ts`、`api/annotationReviewApi.ts`；后端 `annotation_review.py`（目标清单、目标判定、快速浏览、查漏记录、通过与修改记录、导出门槛）与 `annotation_review_routes.py`；共享请求与日志 `api_common.py` |
 | 素材文件夹与批量导入 | `components/MediaLibrary.vue`（抽屉、树、筛选、确认窗）、`components/FolderOrganizer.vue`、`stores/importQueue.ts`；后端 `backend/app/media_library.py` |
 | 批量选择导出 | `components/AnnotationDatasetExport.vue`（湿片：选视频、固定快照、任务列表）→ `components/TrainingDatasetExport.vue`（设置）；`flow/FlowExport.vue`（微流控）；`components/ExportFolderPicker.vue`、`annotation/exportFolders.ts`（共用文件夹选择与去重） |
-| 全身框建议与确认 | `backend/app/services/body_proposal.py` 在原始帧中从头框沿图像细线寻找尾部；`components/BodyCropEditor.vue` 显示建议尾迹、确认或两点重画，湿片与微流控分别用现有保存接口提交 |
+| 全身框建议与确认 | `backend/app/services/body_proposal.py` 组合头框附近的细线搜索与 `tail_direction.py` 的方向追踪、反光过滤及弱尾续追；`components/BodyCropEditor.vue` 显示建议尾迹、确认或两点重画，湿片与微流控分别用现有保存接口提交 |
 | 重复视频与覆盖重新标注 | `stores/workspace/media.ts`、`backend/app/media_reimport.py`、`main.py`；文件恢复日志与轮次保护见 STORAGE_LAYOUT |
 | 导入标注包 | `backend/app/package_import.py`（训练 ZIP → 新素材 + 人工工作区）、`main.py` 的 `/api/track/import-package`；前端 `stores/workspace/media.ts` 的 `importPackage` 与素材库“标注包”按钮 |
 | 追踪证据 | `backend/app/review_evidence.py`（身份风险/对象缺失）/ `endpoint_tracking.py` 写入Tracking行，供追踪自身使用，审查不读取；旧 `concentrated_review` 仅保留历史数据层 |

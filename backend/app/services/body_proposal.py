@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 
 from ..video_frames import FrameReadError, open_capture_at, source_signature
+from . import tail_direction
 
 _ANGLES = np.arange(32) * (2 * np.pi / 32)
 _DX, _DY = np.cos(_ANGLES), np.sin(_ANGLES)
@@ -115,7 +116,7 @@ def _sector_path(ridge, tangent, blocked, center, head_size, starts, sector, spa
     return best
 
 
-def _trace(gray: np.ndarray, head: PixelBox, other_heads: list[PixelBox], *, flow: bool) -> dict:
+def _ridge_trace(gray: np.ndarray, head: PixelBox, other_heads: list[PixelBox], *, flow: bool) -> dict:
     height, width = gray.shape
     x1, y1, x2, y2 = head
     cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
@@ -169,6 +170,62 @@ def _trace(gray: np.ndarray, head: PixelBox, other_heads: list[PixelBox], *, flo
 
 def _withheld(reason: str) -> dict:
     return {'bbox': None, 'tail': [], 'reason': reason}
+
+
+def _trace(gray: np.ndarray, head: PixelBox, other_heads: list[PixelBox], *, flow: bool,
+           source_width: int | None = None) -> dict:
+    original = _ridge_trace(gray, head, other_heads, flow=flow)
+    if original['reason'] == 'image_border':
+        return original
+    # Do not infer optical scale from the head alone: annotation may cover only the dark core.
+    scale = float(np.clip((source_width or gray.shape[1]) / 2048, 1, 2))
+    height, width = gray.shape
+    center = np.array(head).reshape(2, 2).mean(0)
+    left, top = np.maximum(0, np.rint(center).astype(int) - 328)
+    right, bottom = np.rint(center).astype(int) + 328
+    crop = gray[top:bottom, left:right]
+    if min(crop.shape) < 32:
+        return original
+    shift = np.array([left, top])
+    local = center - shift
+    box = np.array(head) - np.tile(shift, 2)
+    neighbors = [np.array(b) - np.tile(shift, 2) for b in other_heads
+                 if b[0] < right and b[2] > left and b[1] < bottom and b[3] > top]
+    path = np.asarray(original['tail']) - shift if original['tail'] else None
+    margin = 3.
+    if path is None or not flow:
+        alt, quality = tail_direction.directional_path(crop, box, neighbors, scale, flow)
+        if alt is not None and tail_direction.outward(alt, local):
+            # A U-turn can bring a good path back near the head. Compare its full span.
+            if path is None or (quality >= 1.2 and
+                                np.linalg.norm(alt[-1]-local) > 1.2*np.linalg.norm(path-local, axis=1).max()):
+                path, margin = alt, 3.5 * scale
+    if path is None:
+        return original
+    path = tail_direction.trim_halo(path, local, max(box[2:]-box[:2]))
+    if path is None:
+        return _withheld('weak')
+    if flow and tail_direction.outward(path, local):
+        extended = tail_direction.flow_tip(crop, path, local, scale, neighbors)
+    elif not flow and scale >= 1.5:
+        extended = tail_direction.wet_tip(crop, path, local, neighbors)
+    else:
+        extended = path
+    if flow:
+        extended = tail_direction.flow_stop(crop, extended, local, scale)
+        if len(extended) < 4:
+            return _withheld('weak')
+    if not tail_direction.clear(extended, crop.shape, neighbors):
+        return original
+    trail = extended + shift
+    low = np.minimum(head[:2], trail.min(0)-margin)
+    high = np.maximum(head[2:], trail.max(0)+margin)
+    if len(extended) > len(path):
+        tip_margin = 5 * scale if flow else 5
+        low = np.minimum(low, trail[-1]-tip_margin)
+        high = np.maximum(high, trail[-1]+tip_margin)
+    return {'bbox': np.r_[np.maximum(low, 0), np.minimum(high, [width, height])].tolist(),
+            'tail': np.round(trail, 2).tolist(), 'reason': None}
 
 
 def suggest(video: Path, frame_index: int, head: PixelBox, other_heads: list[PixelBox], *, flow: bool) -> dict:
